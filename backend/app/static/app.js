@@ -1,6 +1,6 @@
 /**
  * Aerocast — thunderstorm & lightning nowcast UI
- * Plain JS + Leaflet. Works against the FastAPI backend, falls back to
+ * Plain JS + MapLibre GL (3D map). Works against the FastAPI backend, falls back to
  * synthetic data when served statically (Firebase hosting).
  */
 
@@ -12,16 +12,12 @@ const STATE = {
   playTimer: null,
   audioEnabled: false,
   map: null,
-  layers: {
-    radarCanvas: null,
-    satelliteCanvas: null,
-    lightningGroup: null,
-    stormCellsGroup: null,
-    trajectoryGroup: null,
-    searchedAreaGroup: null
-  },
-  baseTileLayers: {},
-  currentBaseLayer: null,
+  mapReady: false,
+  mapQueue: {},
+  markers: {},
+  strikeCols: [],
+  view3d: true,
+  orbit: false,
   layerVisibility: { radar: true, satellite: false, lightning: true, tracking: true },
   currentNowcastData: null,
   regionsData: [],
@@ -121,44 +117,223 @@ document.addEventListener("DOMContentLoaded", async () => {
 });
 
 /* ================= Map ================= */
+const REDUCED_MOTION = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const BLANK_PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+const PITCH_3D = 58, BEARING_3D = -18;
+const fc = (features = []) => ({ type: "FeatureCollection", features });
+const feat = (type, coordinates, properties = {}) => ({ type: "Feature", properties, geometry: { type, coordinates } });
+const ll = ([lat, lon]) => [lon, lat];
+const closeRing = (ring) => [...ring, ring[0]];
+
+function mapStyle() {
+  const raster = (tiles, maxzoom, attribution) => ({ type: "raster", tiles, tileSize: 256, maxzoom, attribution });
+  const esri = (name) => [`https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/${name}/MapServer/tile/{z}/{y}/{x}`];
+  const google = (lyr) => ["mt0", "mt1", "mt2", "mt3"].map(s => `https://${s}.google.com/vt/lyrs=${lyr}&x={x}&y={y}&z={z}`);
+  const geo = { type: "geojson", data: fc() };
+  const img = { type: "image", url: BLANK_PNG, coordinates: [[0, 1], [1, 1], [1, 0], [0, 0]] };
+  const base = (id, extra = {}) => ({ id, type: "raster", source: id, layout: { visibility: id.startsWith("dark") ? "visible" : "none" }, ...extra });
+
+  return {
+    version: 8,
+    sources: {
+      dark: raster(esri("World_Dark_Gray_Base"), 16, "Esri"),
+      dark_ref: raster(esri("World_Dark_Gray_Reference"), 16, "Esri"),
+      google_streets: raster(google("m"), 20, "Google"),
+      google_hybrid: raster(google("y"), 20, "Google"),
+      google_terrain: raster(google("p"), 20, "Google"),
+      osm: raster(["https://tile.openstreetmap.org/{z}/{x}/{y}.png"], 19, "© OpenStreetMap"),
+      openfreemap: { type: "vector", url: "https://tiles.openfreemap.org/planet", attribution: "OpenFreeMap © OpenMapTiles" },
+      satellite: img, radar_img: img,
+      rings: geo, sweep: geo, cone: geo, track: geo, ticks: geo, contours: geo,
+      search_ring: geo, radar_cols: geo, ltg_cols: geo
+    },
+    layers: [
+      { id: "bg", type: "background", paint: { "background-color": "#0a1224" } },
+      // Grey basemap at partial opacity over night navy, so the radar colours carry the scene
+      base("dark", { paint: { "raster-opacity": 0.78 } }),
+      base("dark_ref", { paint: { "raster-opacity": 0.9 } }),
+      base("google_streets"), base("google_hybrid"), base("google_terrain"), base("osm"),
+      { id: "satellite", type: "raster", source: "satellite", layout: { visibility: "none" }, paint: { "raster-opacity": 0.7, "raster-fade-duration": 0 } },
+      { id: "radar-img", type: "raster", source: "radar_img", paint: { "raster-opacity": ["interpolate", ["linear"], ["zoom"], 9.5, 0.55, 11.5, 0.9], "raster-fade-duration": 0 } },
+      { id: "rings", type: "line", source: "rings", paint: { "line-color": "#a9b8ff", "line-opacity": 0.25, "line-width": 1, "line-dasharray": [2, 5] } },
+      { id: "sweep", type: "fill", source: "sweep", paint: { "fill-color": "#b4c3ff", "fill-opacity": ["get", "o"], "fill-antialias": false } },
+      { id: "cone", type: "fill", source: "cone", paint: { "fill-color": "#a9b8ff", "fill-opacity": 0.1 } },
+      { id: "cone-edge", type: "line", source: "cone", paint: { "line-color": "#a9b8ff", "line-opacity": 0.45, "line-width": 1 } },
+      { id: "track", type: "line", source: "track", layout: { "line-cap": "round" }, paint: { "line-color": "#dfe5ff", "line-opacity": 0.9, "line-width": 2.5, "line-dasharray": [0.1, 3] } },
+      { id: "ticks", type: "circle", source: "ticks", paint: { "circle-radius": 4, "circle-color": "#dfe5ff", "circle-stroke-color": "#070a12", "circle-stroke-width": 1.5, "circle-pitch-alignment": "map" } },
+      { id: "contours", type: "line", source: "contours", paint: { "line-color": ["get", "color"], "line-opacity": 0.85, "line-width": 1.5 } },
+      { id: "search-ring", type: "fill", source: "search_ring", paint: { "fill-color": "#ffffff", "fill-opacity": 0.08 } },
+      { id: "search-ring-edge", type: "line", source: "search_ring", paint: { "line-color": "#ffffff", "line-width": 1.5, "line-dasharray": [3, 4] } },
+      { id: "buildings", type: "fill-extrusion", source: "openfreemap", "source-layer": "building", minzoom: 13,
+        paint: { "fill-extrusion-color": "#1c2540", "fill-extrusion-opacity": 0.9,
+                 "fill-extrusion-height": ["coalesce", ["get", "render_height"], 8],
+                 "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0] } },
+      // Radar volume: one column per grid cell, height and colour from reflectivity
+      { id: "radar-cols", type: "fill-extrusion", source: "radar_cols",
+        paint: { "fill-extrusion-color": ["get", "color"], "fill-extrusion-opacity": ["interpolate", ["linear"], ["zoom"], 9.4, 0.85, 10.6, 0], "fill-extrusion-height": ["get", "h"], "fill-extrusion-vertical-gradient": true } },
+      // Cloud-to-ground strikes flash as tall thin channels
+      { id: "ltg-cols", type: "fill-extrusion", source: "ltg_cols",
+        paint: { "fill-extrusion-color": "#fff4c2", "fill-extrusion-opacity": 0.9, "fill-extrusion-height": 11000 } }
+    ]
+  };
+}
+
 function initMap() {
-  if (typeof L === "undefined") { setTimeout(initMap, 250); return; }
+  if (typeof maplibregl === "undefined") { setTimeout(initMap, 250); return; }
   if (STATE.map) return;
 
-  STATE.map = L.map("gisMap", { center: [17.3850, 78.4867], zoom: 9, zoomControl: false });
-  STATE.map.attributionControl.setPrefix(false);
-  L.control.zoom({ position: "bottomright" }).addTo(STATE.map);
-  L.control.scale({ position: "bottomright", imperial: false, maxWidth: 120 }).addTo(STATE.map);
+  try {
+    STATE.map = new maplibregl.Map({
+      container: "gisMap", style: mapStyle(),
+      center: [78.4867, 17.385], zoom: 8.4, pitch: 0, bearing: 0, maxPitch: 75,
+      attributionControl: false, dragRotate: true
+    });
+  } catch (err) {
+    $("gisMap").innerHTML = `<p class="map-error">The map needs WebGL, which this browser has turned off</p>`;
+    return;
+  }
+  const map = STATE.map;
+  map.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-right");
+  map.addControl(new maplibregl.ScaleControl({ maxWidth: 120, unit: "metric" }), "bottom-right");
+  map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "bottom-right");
+  map.addControl({
+    onAdd() {
+      const el = document.createElement("div");
+      el.className = "maplibregl-ctrl maplibregl-ctrl-group view-ctrl";
+      el.innerHTML = `<button type="button" id="btnView3d" aria-label="Switch to flat map">2D</button>
+        <button type="button" id="btnOrbit" aria-label="Rotate the view" aria-pressed="false"><span class="icon">3d_rotation</span></button>`;
+      return el;
+    },
+    onRemove() {}
+  }, "bottom-right");
 
-  // Radar sweep sits above the basemap but under the radar image
-  STATE.map.createPane("sweepPane").style.zIndex = 350;
-
-  STATE.map.on("mousemove", (e) => {
-    const { lat, lng } = e.latlng;
+  map.on("mousemove", (e) => {
+    const { lat, lng } = e.lngLat;
     setText("mapCoords", `${Math.abs(lat).toFixed(3)}° ${lat >= 0 ? "N" : "S"}  ${Math.abs(lng).toFixed(3)}° ${lng >= 0 ? "E" : "W"}`);
   });
-  STATE.map.on("zoomend", sizeRadarSweep);
+  // Any hand on the map stops the slow orbit
+  ["dragstart", "rotatestart", "pitchstart", "wheel", "touchstart"].forEach(ev => map.on(ev, (e) => { if (e.originalEvent) setOrbit(false); }));
 
   const bar = $("legendBar");
   if (bar) bar.style.background = legendGradient();
 
-  const g = (lyr) => L.tileLayer(`https://{s}.google.com/vt/lyrs=${lyr}&x={x}&y={y}&z={z}`, { maxZoom: 20, subdomains: ["mt0", "mt1", "mt2", "mt3"], attribution: "Google" });
-  const esri = (name) => L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/${name}/MapServer/tile/{z}/{y}/{x}`, { maxZoom: 16, attribution: "Esri" });
-  STATE.baseTileLayers = {
-    dark: L.layerGroup([esri("World_Dark_Gray_Base"), esri("World_Dark_Gray_Reference")]),
-    google_streets: g("m"),
-    google_hybrid: g("y"),
-    google_terrain: g("p"),
-    osm: L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" })
-  };
-  STATE.currentBaseLayer = STATE.baseTileLayers.dark.addTo(STATE.map);
-  document.querySelector(".map-card")?.classList.add("base-dark");
+  STATE.view3d = true;
+  $("btnView3d").addEventListener("click", () => setView3d(!STATE.view3d));
+  $("btnOrbit").addEventListener("click", () => setOrbit(!STATE.orbit));
 
-  STATE.layers.stationGroup = L.layerGroup().addTo(STATE.map);
-  STATE.layers.lightningGroup = L.layerGroup().addTo(STATE.map);
-  STATE.layers.stormCellsGroup = L.layerGroup().addTo(STATE.map);
-  STATE.layers.trajectoryGroup = L.layerGroup().addTo(STATE.map);
-  STATE.layers.searchedAreaGroup = L.layerGroup().addTo(STATE.map);
+  map.on("load", () => {
+    STATE.mapReady = true;
+    Object.values(STATE.mapQueue).forEach(fn => fn());
+    STATE.mapQueue = {};
+    // Fly-in: tip the camera from overhead into the storm view
+    map.easeTo({ pitch: PITCH_3D, bearing: BEARING_3D, zoom: 8.9, duration: REDUCED_MOTION ? 0 : 2600 });
+    if (!REDUCED_MOTION) map.once("moveend", () => setOrbit(true));
+    requestAnimationFrame(mapTick);
+  });
+}
+
+// Map drawing waits for the engine and style to load; only the latest call per key is kept
+function whenMapReady(key, fn) {
+  if (STATE.mapReady) fn(); else STATE.mapQueue[key] = fn;
+}
+const setGeo = (id, features) => STATE.map.getSource(id)?.setData(fc(features));
+const setVisible = (id, on) => STATE.map.setLayoutProperty(id, "visibility", on ? "visible" : "none");
+
+function mapFlyTo(lat, lon, zoom) {
+  STATE.map?.flyTo({ center: [lon, lat], zoom, duration: 1200 });
+}
+
+function setView3d(on) {
+  STATE.view3d = on;
+  const btn = $("btnView3d");
+  btn.textContent = on ? "2D" : "3D";
+  btn.setAttribute("aria-label", on ? "Switch to flat map" : "Switch to 3D map");
+  $("legend3d")?.classList.toggle("hidden", !on);
+  ["radar-cols", "ltg-cols"].forEach(id => setVisible(id, on));
+  // In 3D the ground image is a footprint under the columns, and takes over as they fade on zoom-in
+  STATE.map.setPaintProperty("radar-img", "raster-opacity", on ? ["interpolate", ["linear"], ["zoom"], 9.5, 0.55, 11.5, 0.9] : 0.9);
+  if (!on) setOrbit(false);
+  STATE.map.easeTo({ pitch: on ? PITCH_3D : 0, bearing: on ? BEARING_3D : 0, duration: REDUCED_MOTION ? 0 : 1000 });
+}
+
+function setOrbit(on) {
+  if (on && (!STATE.view3d || REDUCED_MOTION)) return;
+  STATE.orbit = on;
+  $("btnOrbit")?.setAttribute("aria-pressed", String(on));
+}
+
+// HTML markers (bolts, labels, pins) grouped so a redraw can clear them
+function addMarker(group, lngLat, html, { tip, size = 0, onClick, z = 0 } = {}) {
+  const el = document.createElement("div");
+  el.className = "map-marker";
+  el.style.width = el.style.height = `${size}px`;
+  if (z) el.style.zIndex = 455 + z;
+  el.innerHTML = html;
+  const marker = new maplibregl.Marker({ element: el }).setLngLat(lngLat).addTo(STATE.map);
+  let popup = null;
+  if (tip) {
+    popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, offset: size / 2 + 6, className: "map-tip" }).setHTML(tip);
+    el.addEventListener("mouseenter", () => popup.setLngLat(marker.getLngLat()).addTo(STATE.map));
+    el.addEventListener("mouseleave", () => popup.remove());
+  }
+  if (onClick) el.addEventListener("click", onClick);
+  (STATE.markers[group] ||= []).push([marker, popup]);
+}
+function clearMarkers(group) {
+  (STATE.markers[group] || []).forEach(([m, p]) => { m.remove(); p?.remove(); });
+  STATE.markers[group] = [];
+}
+
+// Circle as a ring of [lon, lat], radius in km
+function circleRing(lat, lon, km, n = 96) {
+  const k = Math.cos(lat * Math.PI / 180), r = km / 111.32;
+  const ring = [];
+  for (let i = 0; i <= n; i++) {
+    const a = (i / n) * 2 * Math.PI;
+    ring.push([lon + r * Math.sin(a) / k, lat + r * Math.cos(a)]);
+  }
+  return ring;
+}
+
+// One animation loop for the sweep, orbit, column rise and lightning flashes
+function mapTick(now) {
+  const map = STATE.map;
+  const dt = Math.min(64, now - (STATE.lastTick || now));
+  STATE.lastTick = now;
+
+  if (!REDUCED_MOTION) {
+    // Radar sweep: a 90° fading wedge turning once every 6 s
+    const st = STATE.station;
+    if (st) {
+      const head = (now / 6000) * 360, k = Math.cos(st[0] * Math.PI / 180), r = 150 / 111.32;
+      const slices = [];
+      for (let i = 0; i < 18; i++) {
+        const a0 = (head - 90 + i * 5) * Math.PI / 180, a1 = (head - 90 + (i + 1) * 5) * Math.PI / 180;
+        const pt = (a) => [st[1] + r * Math.sin(a) / k, st[0] + r * Math.cos(a)];
+        slices.push(feat("Polygon", [[[st[1], st[0]], pt(a0), pt((a0 + a1) / 2), pt(a1), [st[1], st[0]]]], { o: 0.24 * Math.pow((i + 1) / 18, 2.2) }));
+      }
+      setGeo("sweep", slices);
+    }
+
+    if (STATE.orbit && !map.isMoving()) map.setBearing(map.getBearing() + dt * 0.004);
+
+    // Columns rise in a wave from the radar outwards
+    if (STATE.riseStart != null) {
+      const t = Math.min(1, (now - STATE.riseStart) / 1800), k = 1 - Math.pow(1 - t, 3);
+      map.setPaintProperty("radar-cols", "fill-extrusion-height",
+        t >= 1 ? ["get", "h"] : ["*", ["get", "h"], ["max", 0, ["min", 1, ["-", k * 1.7, ["*", ["get", "d"], 0.7]]]]]);
+      if (t >= 1) STATE.riseStart = null;
+    }
+
+    // Each strike flickers on its own rhythm, two quick pulses every few seconds
+    const lit = STATE.strikeCols.filter(s => {
+      const p = (now / 1000 + s.phase) % s.period;
+      return p < 0.09 || (p > 0.16 && p < 0.22);
+    });
+    const key = lit.map(s => s.id).join();
+    if (key !== STATE.litKey) { STATE.litKey = key; setGeo("ltg_cols", lit.map(s => s.f)); }
+  }
+  requestAnimationFrame(mapTick);
 }
 
 /* ================= Data ================= */
@@ -784,75 +959,90 @@ function coneAround(points, leads) {
   return left.concat(right.reverse());
 }
 
-// Sweep is a CSS disc sized to the 150 km radar range at the current zoom
-function sizeRadarSweep() {
-  const m = STATE.layers.sweepMarker;
-  if (!m || !STATE.map) return;
-  const lat = m.getLatLng().lat;
-  const mPerPx = 40075016.686 * Math.cos(lat * Math.PI / 180) / Math.pow(2, STATE.map.getZoom() + 8);
-  const d = Math.round(2 * 150000 / mPerPx);
-  // Past ~3000px (zoomed far in) the disc is mostly off-screen, so skip it
-  const html = d > 3000 ? "" : `<div class="radar-sweep" style="width:${d}px;height:${d}px"></div>`;
-  m.setIcon(L.divIcon({ className: "", html, iconSize: [d, d], iconAnchor: [d / 2, d / 2] }));
+function renderRadarStation() {
+  clearMarkers("station");
+  const reg = STATE.regionsData.find(r => r.id === STATE.currentRegion);
+  STATE.station = reg?.center || null;
+  if (!reg?.center) { setGeo("rings", []); setGeo("sweep", []); return; }
+  const [lat, lon] = reg.center;
+  setGeo("rings", [50, 100, 150].map(km => feat("LineString", circleRing(lat, lon, km))));
+  addMarker("station", [lon, lat], `<div class="station-dot"></div>`, {
+    size: 10, tip: `<b>${escapeHtml(reg.dwr_station || "Doppler weather radar")}</b><br>150 km range`
+  });
 }
 
-function renderRadarStation() {
-  const group = STATE.layers.stationGroup;
-  if (!group) return;
-  group.clearLayers();
-  STATE.layers.sweepMarker = null;
-  const reg = STATE.regionsData.find(r => r.id === STATE.currentRegion);
-  if (!reg?.center) return;
-
-  [50, 100, 150].forEach(km => group.addLayer(L.circle(reg.center, {
-    radius: km * 1000, color: "#a9b8ff", weight: 1, opacity: 0.22, fill: false, dashArray: "2 6", interactive: false
-  })));
-  STATE.layers.sweepMarker = L.marker(reg.center, { pane: "sweepPane", interactive: false, keyboard: false, icon: L.divIcon({ className: "" }) });
-  group.addLayer(STATE.layers.sweepMarker);
-  sizeRadarSweep();
-  group.addLayer(L.marker(reg.center, {
-    icon: L.divIcon({ className: "", html: `<div class="station-dot"></div>`, iconSize: [10, 10], iconAnchor: [5, 5] })
-  }).bindTooltip(`<b>${escapeHtml(reg.dwr_station || "Doppler weather radar")}</b><br>150 km range`, { direction: "top" }));
+// One extruded column per radar grid cell. h is the echo-top height in metres,
+// d the distance from the grid centre (0..1) so the rise can run as a wave.
+function radarColumns({ rows, cols, grid, bounds }) {
+  const [s, w, n, e] = bounds, dLat = (n - s) / rows, dLon = (e - w) / cols, inset = 0.14;
+  const out = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const dbz = grid[r][c];
+      if (!(dbz >= 15)) continue;
+      const [R, G, B] = radarColor(dbz);
+      const y0 = s + (r + inset) * dLat, y1 = s + (r + 1 - inset) * dLat;
+      const x0 = w + (c + inset) * dLon, x1 = w + (c + 1 - inset) * dLon;
+      out.push(feat("Polygon", [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]], {
+        color: `rgb(${R},${G},${B})`,
+        // Nonlinear: light rain lies flat, storm cores tower to ~16 km echo tops
+        h: Math.round(16000 * Math.pow(Math.min(1, (dbz - 12) / 53), 1.8)),
+        d: Math.min(1, Math.hypot(r / rows - 0.5, c / cols - 0.5) * 2)
+      }));
+    }
+  }
+  return out;
 }
 
 function renderMapOverlays(radarData, nowcast) {
-  if (!STATE.map) return;
+  whenMapReady("overlays", () => drawMapOverlays(radarData, nowcast));
+}
+
+function drawMapOverlays(radarData, nowcast) {
   renderRadarStation();
 
-  // 1. Radar
-  if (STATE.layers.radarCanvas) {
-    STATE.map.removeLayer(STATE.layers.radarCanvas);
-    STATE.layers.radarCanvas = null;
-  }
-  if (STATE.layerVisibility.radar && radarData?.grid) {
-    const b = radarData.bounds;
-    STATE.layers.radarCanvas = L.imageOverlay(renderRadarImage(radarData), [[b[0], b[1]], [b[2], b[3]]], { opacity: 0.9, interactive: false }).addTo(STATE.map);
+  // 1. Radar: smooth image on the ground, columns above it
+  const showRadar = STATE.layerVisibility.radar && radarData?.grid;
+  setVisible("radar-img", showRadar);
+  setVisible("radar-cols", showRadar && STATE.view3d);
+  if (showRadar) {
+    const [s, w, n, e] = radarData.bounds;
+    STATE.map.getSource("radar_img").updateImage({ url: renderRadarImage(radarData), coordinates: [[w, n], [e, n], [e, s], [w, s]] });
+    setGeo("radar_cols", radarColumns(radarData));
+    // Rise from the ground on first load and on a region change, not on every timeline step
+    if (STATE.riseRegion !== STATE.currentRegion && !REDUCED_MOTION) {
+      STATE.riseRegion = STATE.currentRegion;
+      STATE.riseStart = performance.now();
+    }
   }
 
-  // 2. Lightning: bolts for cloud-to-ground, small bolts for in-cloud, fading with age
-  const ltg = STATE.layers.lightningGroup;
-  ltg?.clearLayers();
-  if (ltg && STATE.layerVisibility.lightning) {
-    (nowcast.recent_lightning_strikes || []).forEach(s => {
+  // 2. Lightning: bolts on the ground, fading with age; ground strikes also flash in 3D
+  clearMarkers("ltg");
+  STATE.strikeCols = [];
+  STATE.litKey = null;
+  if (STATE.layerVisibility.lightning) {
+    (nowcast.recent_lightning_strikes || []).forEach((s, i) => {
       const age = s.age_seconds ?? 0;
       const cg = s.strike_type === "CG";
       const size = cg ? 18 : 12;
       const opacity = Math.max(0.35, 1 - age / 900).toFixed(2);
       const when = age < 60 ? `${age} s ago` : `${Math.round(age / 60)} min ago`;
-      ltg.addLayer(L.marker([s.lat, s.lon], {
-        icon: L.divIcon({
-          className: "", iconSize: [size, size], iconAnchor: [size / 2, size / 2],
-          html: `<svg class="bolt ${cg ? "" : "ic"} ${age < 60 ? "fresh" : ""}" style="opacity:${opacity}" viewBox="0 0 24 24"><path d="M13.5 2 4.5 13.5h6.5L9.5 22l10-12.5h-6.8z"/></svg>`
-        })
-      }).bindTooltip(`<b>${cg ? "Cloud-to-ground" : "In-cloud"} lightning</b><br>${Math.abs(s.peak_current_ka).toFixed(0)} kA · ${when}`, { direction: "top" }));
+      addMarker("ltg", [s.lon, s.lat],
+        `<svg class="bolt ${cg ? "" : "ic"} ${age < 60 ? "fresh" : ""}" style="opacity:${opacity}" viewBox="0 0 24 24"><path d="M13.5 2 4.5 13.5h6.5L9.5 22l10-12.5h-6.8z"/></svg>`,
+        { size, tip: `<b>${cg ? "Cloud-to-ground" : "In-cloud"} lightning</b><br>${Math.abs(s.peak_current_ka).toFixed(0)} kA · ${when}` });
+      if (cg && age < 600) {
+        const r = 0.0045, k = Math.cos(s.lat * Math.PI / 180);
+        const f = feat("Polygon", [[[s.lon - r / k, s.lat - r], [s.lon + r / k, s.lat - r], [s.lon + r / k, s.lat + r], [s.lon - r / k, s.lat + r], [s.lon - r / k, s.lat - r]]]);
+        STATE.strikeCols.push({ id: i, f, period: 2.5 + (i * 0.77) % 3, phase: (i * 1.37) % 5 });
+      }
     });
   }
+  setGeo("ltg_cols", REDUCED_MOTION ? STATE.strikeCols.map(s => s.f) : []);
 
   // 3. Storm cells, outlines and forecast tracks
-  const cells = STATE.layers.stormCellsGroup, track = STATE.layers.trajectoryGroup;
-  cells?.clearLayers();
-  track?.clearLayers();
-  if (!cells || !track) return;
+  clearMarkers("cells");
+  clearMarkers("track");
+  const contours = [], cones = [], tracks = [], ticks = [];
 
   (nowcast.active_cells || []).forEach(cell => {
     const level = THREAT_LEVEL[cell.severity] || "high";
@@ -860,64 +1050,59 @@ function renderMapOverlays(radarData, nowcast) {
     const here = [cell.centroid_lat, cell.centroid_lon];
 
     if (cell.contour_polygon?.length > 2) {
-      cells.addLayer(L.polygon(cell.contour_polygon, { color, weight: 1.5, opacity: 0.85, fill: false, interactive: false }));
+      contours.push(feat("LineString", closeRing(cell.contour_polygon.map(ll)), { color }));
     }
 
     if (STATE.layerVisibility.tracking && cell.trajectory?.length) {
       const pts = [here, ...cell.trajectory.map(p => [p.lat, p.lon])];
       const leads = [0, ...cell.trajectory.map(p => p.lead_time_min)];
-      track.addLayer(L.polygon(coneAround(pts, leads), {
-        color: "#a9b8ff", weight: 1, opacity: 0.45, fillColor: "#a9b8ff", fillOpacity: 0.1, interactive: false
-      }));
-      track.addLayer(L.polyline(pts, { color: "#dfe5ff", weight: 2.5, opacity: 0.9, dashArray: "1 7", lineCap: "round", interactive: false }));
+      cones.push(feat("Polygon", [closeRing(coneAround(pts, leads).map(ll))]));
+      tracks.push(feat("LineString", pts.map(ll)));
       cell.trajectory.forEach(p => {
-        track.addLayer(L.circleMarker([p.lat, p.lon], { radius: 4, color: "#070a12", weight: 1.5, fillColor: "#dfe5ff", fillOpacity: 1, interactive: false }));
-        track.addLayer(L.marker([p.lat, p.lon], {
-          interactive: false, keyboard: false,
-          icon: L.divIcon({ className: "", iconSize: [0, 0], html: `<span class="track-tick">+${p.lead_time_min}m</span>` })
-        }));
+        ticks.push(feat("Point", [p.lon, p.lat]));
+        addMarker("track", [p.lon, p.lat], `<span class="track-tick">+${p.lead_time_min}m</span>`);
       });
     }
 
     const speed = Math.round(cell.speed_kmh || 0);
-    cells.addLayer(L.marker(here, {
-      zIndexOffset: 500,
-      icon: L.divIcon({
-        className: "", iconSize: [24, 24], iconAnchor: [12, 12],
-        html: `<div class="cell-marker" data-level="${level}" style="--risk:${color}">
-                 <span class="cell-pulse"></span><span class="cell-core"></span>
-                 <span class="cell-label"><b>${escapeHtml(cell.severity || "")}</b> storm${speed ? ` · ${speed} km/h ${escapeHtml(cell.direction_cardinal || "")}` : ""}</span>
-               </div>`
-      })
-    }).bindTooltip(`<b>${escapeHtml(cell.cell_id)}</b><br>${Number(cell.max_reflectivity_dbz).toFixed(0)} dBZ peak${cell.growth_state ? ` · ${escapeHtml(cell.growth_state)}` : ""}${cell.area_sq_km ? `<br>${Math.round(cell.area_sq_km)} km²` : ""}`, { direction: "top", offset: [0, -10] }));
+    addMarker("cells", ll(here),
+      `<div class="cell-marker" data-level="${level}" style="--risk:${color}">
+         <span class="cell-pulse"></span><span class="cell-core"></span>
+         <span class="cell-label"><b>${escapeHtml(cell.severity || "")}</b> storm${speed ? ` · ${speed} km/h ${escapeHtml(cell.direction_cardinal || "")}` : ""}</span>
+       </div>`,
+      { size: 24, z: 2, tip: `<b>${escapeHtml(cell.cell_id)}</b><br>${Number(cell.max_reflectivity_dbz).toFixed(0)} dBZ peak${cell.growth_state ? ` · ${escapeHtml(cell.growth_state)}` : ""}${cell.area_sq_km ? `<br>${Math.round(cell.area_sq_km)} km²` : ""}` });
   });
+  setGeo("contours", contours);
+  setGeo("cone", cones);
+  setGeo("track", tracks);
+  setGeo("ticks", ticks);
 }
 
 function renderSatellite(sat) {
-  if (STATE.layers.satelliteCanvas) {
-    STATE.map?.removeLayer(STATE.layers.satelliteCanvas);
-    STATE.layers.satelliteCanvas = null;
-  }
-  if (!STATE.map || !STATE.layerVisibility.satellite || !sat?.grid) return;
+  whenMapReady("satellite", () => {
+    const on = STATE.layerVisibility.satellite && sat?.grid;
+    setVisible("satellite", on);
+    if (!on) return;
 
-  const { rows, cols, grid, bounds } = sat;
-  const canvas = document.createElement("canvas");
-  canvas.width = cols; canvas.height = rows;
-  const ctx = canvas.getContext("2d");
-  const img = ctx.createImageData(cols, rows);
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const t = grid[rows - 1 - r][c];
-      const i = (r * cols + c) * 4;
-      // Colder cloud tops = taller storms = brighter and more opaque
-      const k = Math.max(0, Math.min(1, -t / 80));
-      img.data[i] = 150 + 80 * k; img.data[i + 1] = 170 + 70 * k; img.data[i + 2] = 210 + 45 * k;
-      img.data[i + 3] = t > 0 ? 0 : Math.round(40 + 140 * k);
+    const { rows, cols, grid, bounds } = sat;
+    const canvas = document.createElement("canvas");
+    canvas.width = cols; canvas.height = rows;
+    const ctx = canvas.getContext("2d");
+    const img = ctx.createImageData(cols, rows);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const t = grid[rows - 1 - r][c];
+        const i = (r * cols + c) * 4;
+        // Colder cloud tops = taller storms = brighter and more opaque
+        const k = Math.max(0, Math.min(1, -t / 80));
+        img.data[i] = 150 + 80 * k; img.data[i + 1] = 170 + 70 * k; img.data[i + 2] = 210 + 45 * k;
+        img.data[i + 3] = t > 0 ? 0 : Math.round(40 + 140 * k);
+      }
     }
-  }
-  ctx.putImageData(img, 0, 0);
-  STATE.layers.satelliteCanvas = L.imageOverlay(canvas.toDataURL(), [[bounds[0], bounds[1]], [bounds[2], bounds[3]]], { opacity: 0.7, interactive: false }).addTo(STATE.map);
-  STATE.layers.radarCanvas?.bringToFront();
+    ctx.putImageData(img, 0, 0);
+    const [s, w, n, e] = bounds;
+    STATE.map.getSource("satellite").updateImage({ url: canvas.toDataURL(), coordinates: [[w, n], [e, n], [e, s], [w, s]] });
+  });
 }
 
 /* ================= Timeline ================= */
@@ -961,7 +1146,7 @@ function setupEventListeners() {
   $("regionSelector")?.addEventListener("change", async (e) => {
     STATE.currentRegion = e.target.value;
     const reg = STATE.regionsData.find(r => r.id === STATE.currentRegion);
-    if (reg && STATE.map) STATE.map.flyTo(reg.center, 9, { duration: 1 });
+    if (reg) mapFlyTo(reg.center[0], reg.center[1], 8.9);
     await fetchAndRenderData();
   });
 
@@ -999,11 +1184,10 @@ function setupEventListeners() {
     e.currentTarget.setAttribute("aria-expanded", String(open));
   });
   $("baseMapSelect")?.addEventListener("change", (e) => {
-    const next = STATE.baseTileLayers[e.target.value];
-    if (!next || !STATE.map) return;
-    if (STATE.currentBaseLayer) STATE.map.removeLayer(STATE.currentBaseLayer);
-    STATE.currentBaseLayer = next.addTo(STATE.map); // tiles sit in their own pane, under the radar
-    document.querySelector(".map-card")?.classList.toggle("base-dark", e.target.value === "dark");
+    whenMapReady("base", () => ["dark", "google_streets", "google_hybrid", "google_terrain", "osm"].forEach(id => {
+      setVisible(id, id === e.target.value);
+      if (id === "dark") setVisible("dark_ref", e.target.value === "dark");
+    }));
   });
   const layerToggle = (id, key) => $(id)?.addEventListener("change", (e) => {
     STATE.layerVisibility[key] = e.target.checked;
@@ -1334,7 +1518,7 @@ function initAreaSearch() {
   $("btnCloseSearchedArea")?.addEventListener("click", () => $("searchedAreaCard")?.classList.add("hidden"));
   $("btnRecenterSearchedArea")?.addEventListener("click", () => {
     const s = STATE.searchedLocation;
-    if (s && STATE.map) STATE.map.flyTo([s.lat, s.lon], 11, { duration: 1 });
+    if (s) mapFlyTo(s.lat, s.lon, 11);
   });
   $("btnSwitchToNearestRadar")?.addEventListener("click", async () => {
     const regId = STATE.searchedAssessment?.nearest_region_id;
@@ -1344,14 +1528,15 @@ function initAreaSearch() {
     showToast(`Using ${STATE.searchedAssessment.nearest_radar_station}`, "info");
     await fetchAndRenderData();
     const s = STATE.searchedLocation;
-    if (s && STATE.map) STATE.map.flyTo([s.lat, s.lon], 11, { duration: 1 });
+    if (s) mapFlyTo(s.lat, s.lon, 11);
   });
   $("btnClearAreaPin")?.addEventListener("click", clearSearchedArea);
 
   const attachMapClick = () => {
     if (!STATE.map) { setTimeout(attachMapClick, 250); return; }
     STATE.map.on("click", (e) => {
-      const { lat, lng } = e.latlng;
+      if (e.originalEvent.target.closest?.(".maplibregl-marker")) return; // marker clicks are their own
+      const { lat, lng } = e.lngLat;
       $("mapHint")?.classList.add("hidden");
       selectSearchedArea({ name: `Pinned spot ${lat.toFixed(3)}°, ${lng.toFixed(3)}°`, lat, lon: lng, category: "coordinate", state: "Pinned" });
     });
@@ -1448,9 +1633,7 @@ async function selectSearchedArea(loc) {
   if (clearBtn) clearBtn.classList.remove("hidden");
   if (dropdown) dropdown.classList.add("hidden");
 
-  if (STATE.map) {
-    STATE.map.flyTo([loc.lat, loc.lon], 11, { duration: 1.2 });
-  }
+  mapFlyTo(loc.lat, loc.lon, 11);
   showToast(`Located ${loc.name}`, "info");
 
   await fetchAndRenderSearchedAreaThreat(loc.lat, loc.lon, loc.name, loc.category, true);
@@ -1611,41 +1794,20 @@ async function fetchAndRenderSearchedAreaThreat(lat, lon, name, category = "loca
 }
 
 function renderSearchedAreaPin(data, category) {
-  if (!STATE.layers.searchedAreaGroup || !STATE.map) return;
-  STATE.layers.searchedAreaGroup.clearLayers();
-
-  const lat = data.query_lat;
-  const lon = data.query_lon;
-
-  const pinIcon = L.divIcon({
-    className: "search-pin-divicon",
-    html: `
+  whenMapReady("search", () => {
+    clearMarkers("search");
+    const lat = data.query_lat, lon = data.query_lon;
+    addMarker("search", [lon, lat], `
       <div class="search-pin-wrapper">
         <div class="search-radar-beacon"></div>
         <div class="search-pin-center"></div>
-      </div>
-    `,
-    iconSize: [32, 32],
-    iconAnchor: [16, 16]
+      </div>`, {
+      size: 32, z: 3,
+      tip: `<b>${escapeHtml(data.location_name)}</b><br>${escapeHtml(data.threat_level)} threat (${data.threat_score_pct}%)`,
+      onClick: () => renderSearchedAreaCard(data, category)
+    });
+    setGeo("search_ring", [feat("Polygon", [circleRing(lat, lon, 10)])]);
   });
-
-  const marker = L.marker([lat, lon], { icon: pinIcon, zIndexOffset: 1000 });
-  marker.bindTooltip(`<b>${data.location_name}</b><br>${data.threat_level} Threat (${data.threat_score_pct}%)`, { direction: "top", offset: [0, -12] });
-  marker.on("click", () => {
-    document.getElementById("searchedAreaCard")?.classList.remove("hidden");
-    renderSearchedAreaCard(data, category);
-  });
-  STATE.layers.searchedAreaGroup.addLayer(marker);
-
-  const ring = L.circle([lat, lon], {
-    radius: 10000,
-    color: "#ffffff",
-    fillColor: "#ffffff",
-    fillOpacity: 0.08,
-    weight: 1.5,
-    dashArray: "4, 6"
-  });
-  STATE.layers.searchedAreaGroup.addLayer(ring);
 }
 
 const THREAT_LEVEL = { Low: "low", Moderate: "moderate", High: "high", Severe: "severe" };
@@ -1679,7 +1841,7 @@ function renderSearchedAreaCard(data) {
 function clearSearchedArea() {
   STATE.searchedLocation = null;
   STATE.searchedAssessment = null;
-  STATE.layers.searchedAreaGroup?.clearLayers();
+  whenMapReady("search", () => { clearMarkers("search"); setGeo("search_ring", []); });
   $("searchedAreaCard")?.classList.add("hidden");
   if ($("areaSearchInput")) $("areaSearchInput").value = "";
   $("btnClearSearch")?.classList.add("hidden");

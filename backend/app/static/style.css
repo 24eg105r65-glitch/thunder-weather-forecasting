@@ -364,37 +364,47 @@ select option { background: var(--card); color: var(--text); }
   box-shadow: 0 2px 4px rgba(20, 15, 5, 0.08), 0 20px 48px rgba(20, 15, 5, 0.18);
 }
 #gisMap { position: absolute; inset: 0; background: #070a12; }
-/* Night-navy tint over the grey basemap so the radar colours carry the scene */
-.map-card.base-dark .leaflet-tile-pane { filter: sepia(0.35) hue-rotate(185deg) saturate(1.5) brightness(0.92); }
-/* Edge vignette for depth; sits over the map, under the panels */
+/* Edge vignette for depth; sits over the map, under the markers and panels */
 .map-card::after {
   content: ""; position: absolute; inset: 0; z-index: 450; pointer-events: none;
   box-shadow: inset 0 0 120px 10px rgba(4, 6, 14, 0.7);
 }
-.leaflet-container { font-family: var(--sans); }
-.leaflet-control-zoom { border: 1px solid var(--line-strong) !important; border-radius: var(--radius) !important; overflow: hidden; }
-.leaflet-control-zoom a {
-  background: var(--card) !important; color: var(--text) !important;
-  border-color: var(--line) !important;
+.maplibregl-map { font-family: var(--sans); }
+.maplibregl-marker { z-index: 455; }
+.maplibregl-popup { z-index: 470; }
+.maplibregl-ctrl-bottom-right { z-index: 480; }
+.map-error { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-2); }
+
+.maplibregl-ctrl-group {
+  background: var(--card) !important; border: 1px solid var(--line-strong);
+  border-radius: var(--radius) !important; box-shadow: none !important; overflow: hidden;
 }
-.leaflet-control-zoom a:hover { background: var(--raised) !important; }
-.leaflet-control-scale-line {
+.maplibregl-ctrl-group button { width: 32px; height: 32px; background-color: transparent; }
+.maplibregl-ctrl-group button + button { border-top: 1px solid var(--line) !important; }
+.maplibregl-ctrl-group button:not(:disabled):hover { background-color: var(--raised) !important; }
+/* MapLibre's control glyphs are dark; flip them for the dark map */
+.maplibregl-ctrl-group .maplibregl-ctrl-icon { filter: invert(0.88); }
+.view-ctrl button { display: grid; place-items: center; color: var(--text); font: 500 12px/1 var(--mono); }
+.view-ctrl .icon { font-size: 18px; color: var(--text-2); }
+.view-ctrl button[aria-pressed="true"] .icon { color: var(--accent); }
+.maplibregl-ctrl-scale {
   background: rgba(7, 10, 18, 0.6); color: var(--text-2);
   border-color: var(--text-2); font: 400 10px/14px var(--mono);
 }
-.leaflet-control-attribution {
-  background: rgba(7, 10, 18, 0.6) !important; color: var(--muted) !important;
-  font-size: 10px; border-radius: 6px 0 0 0;
+.maplibregl-ctrl-attrib, .maplibregl-ctrl-attrib.maplibregl-compact {
+  background: rgba(7, 10, 18, 0.6) !important; color: var(--muted);
 }
-.leaflet-control-attribution a { color: var(--text-2) !important; }
-.leaflet-tooltip {
+.maplibregl-ctrl-attrib a { color: var(--text-2); }
+.maplibregl-ctrl-attrib-button { filter: invert(0.88); background-color: transparent !important; }
+.map-tip .maplibregl-popup-content {
   background: var(--card); color: var(--text);
   border: 1px solid var(--line-strong); border-radius: 8px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-  font-size: 12px; line-height: 16px;
+  padding: 6px 10px; font-size: 12px; line-height: 16px;
 }
-.leaflet-tooltip-top:before { border-top-color: var(--card); }
-.leaflet-tooltip b { font-weight: 500; }
+.map-tip .maplibregl-popup-tip { border-top-color: var(--card); border-bottom-color: var(--card); }
+.map-tip b { font-weight: 500; }
+.map-marker { display: grid; place-items: center; }
 
 .map-panel {
   position: absolute; z-index: 500;
@@ -450,6 +460,7 @@ select option { background: var(--card); color: var(--text); }
 .legend-bar { height: 8px; border-radius: 4px; }
 .legend-ticks { display: flex; justify-content: space-between; margin-top: 4px; font: 400 10px/14px var(--mono); color: var(--muted); }
 .legend-words { display: flex; justify-content: space-between; margin-top: 2px; font-size: 11px; color: var(--text-2); }
+.legend-3d { margin-top: 6px; font-size: 11px; color: var(--muted); }
 .legend-coords { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); font: 400 11px/16px var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; }
 
 .map-hint {
@@ -471,7 +482,7 @@ select option { background: var(--card); color: var(--text); }
 .place-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 
 /* Searched place pin */
-.search-pin-wrapper { position: relative; width: 32px; height: 32px; display: grid; place-items: center; }
+.search-pin-wrapper { position: relative; width: 32px; height: 32px; display: grid; place-items: center; cursor: pointer; }
 .search-radar-beacon {
   position: absolute; inset: 0; border-radius: 50%;
   border: 1.5px solid #fff;
@@ -479,13 +490,6 @@ select option { background: var(--card); color: var(--text); }
 }
 .search-pin-center { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 3px solid #2747c7; }
 
-/* Radar sweep around the Doppler station (live, so it moves) */
-.radar-sweep {
-  border-radius: 50%;
-  background: conic-gradient(from 0deg, rgba(150, 175, 255, 0) 0deg, rgba(150, 175, 255, 0) 250deg, rgba(150, 175, 255, 0.035) 320deg, rgba(170, 190, 255, 0.09) 354deg, rgba(210, 222, 255, 0.22) 360deg);
-  animation: sweep 6s linear infinite;
-}
-@keyframes sweep { to { transform: rotate(360deg); } }
 .station-dot { width: 10px; height: 10px; border-radius: 50%; background: #c9d4ff; border: 2px solid #070a12; box-shadow: 0 0 0 1px #c9d4ff; }
 
 /* Storm cell marker: core + slow pulse ring in its risk colour */
@@ -503,6 +507,7 @@ select option { background: var(--card); color: var(--text); }
 
 /* Forecast track ticks */
 .track-tick {
+  position: absolute; left: 0; top: 0;
   transform: translate(10px, -50%); display: inline-block; white-space: nowrap;
   padding: 1px 6px; border-radius: 4px;
   background: rgba(7, 10, 18, 0.8); color: #c9d4ff;
