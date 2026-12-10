@@ -13,7 +13,7 @@ def test_e2e():
     # 1. Frontend Web Assets
     req = urllib.request.urlopen(f"{BASE_URL}/")
     html = req.read().decode("utf-8")
-    assert req.status == 200 and "AEROCAST" in html, "index.html failed"
+    assert req.status == 200 and "aerocast" in html.lower(), "index.html failed"
     print("[OK] Frontend UI Root / returned 200 OK with HTML structure")
 
     req_css = urllib.request.urlopen(f"{BASE_URL}/static/style.css")

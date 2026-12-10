@@ -150,10 +150,15 @@ python backend/test_e2e.py
 
 ## 🖥️ 6. Key Features Demonstrated in UI
 
-1. **Interactive GIS Map**: Multi-layer toggles for IMD Radar (dBZ), INSAT-3D Satellite (CTT), Lightning Strikes (CG/IC), and Storm Vector / Uncertainty Cones.
-2. **Timeline Playback**: Step through observations ($t-60\text{m} \to t_0$) and nowcasts ($+15\text{m} \to +90\text{m}$) with animated storm cell evolution.
-3. **AI Threat Assessment**: Real-time storm probability gauge, lightning threat severity, motion vectors, and Schultz 2σ Lightning Jump status.
-4. **Explainable AI (XAI)**: Contextual breakdown explaining *why* the AI assigned the probability.
-5. **Interactive "What-If" AI Sandbox**: Real-time sliders allowing judges/meteorologists to simulate custom atmospheric instability and see instant AI model reactions.
-6. **CAP Early Warning Broadcast Simulator**: Common Alerting Protocol (CAP) compliant mobile/SMS alert previews with NDMA life-safety directives.
-7. **Model Verification Stats**: Live ROC-AUC, CSI threat score, POD, FAR, confusion matrix, and feature importance inspection.
+The dashboard has two views, switched in the top bar:
+
+- **Simple** (default, for the public): a plain-language status card (risk level, what to expect, when), the chance of a thunderstorm at 30 / 60 / 90 minutes, current ground weather, and do / avoid safety advice.
+- **Detailed** (for forecasters): adds storm-cell figures (reflectivity, echo top, cloud-top temperature, lightning rate and 2σ jump, CAPE, CIN, lifted index, VIL and derived estimates), the What-If simulator, Skew-T sounding, meteogram, model accuracy, and CAP 1.2 XML / GeoJSON warning feeds.
+
+Shared by both views:
+
+1. **Map**: radar reflectivity, INSAT-3D cloud tops, lightning strikes and the projected storm path, on a dark, street, satellite or terrain base map.
+2. **Place search**: search any city or area (Ctrl/⌘ K), or tap the map, to get a local risk score, the nearest storm and advice for that spot.
+3. **Timeline**: step or play from 60 minutes ago to 90 minutes ahead (Space to play).
+4. **Active warnings**: CAP-style warnings with affected zones, hazards and safety steps, with an optional sound on new warnings.
+5. **Weather assistant**: ask about safety, storm timing, hail or another city.

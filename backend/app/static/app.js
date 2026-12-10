@@ -1,18 +1,20 @@
 /**
- * Aerocast-AI: Operational Multimodal Thunderstorm & Lightning Nowcasting Cockpit
- * Zero-dependency, high-reliability frontend engine with Google Maps Leaflet integration
+ * Aerocast — thunderstorm & lightning nowcast UI
+ * Plain JS + Leaflet. Works against the FastAPI backend, falls back to
+ * synthetic data when served statically (Firebase hosting).
  */
 
 const STATE = {
   currentRegion: "hyderabad",
-  selectedLead: "30m", // "30m", "60m", "90m"
-  timeOffsetIdx: 4,    // 0 to 9 (4 = T-0 Live Scan)
+  selectedLead: "30m",
+  timeOffsetIdx: 4,    // 0..9, 4 = now
   isPlaying: false,
   playTimer: null,
   audioEnabled: false,
   map: null,
   layers: {
     radarCanvas: null,
+    satelliteCanvas: null,
     lightningGroup: null,
     stormCellsGroup: null,
     trajectoryGroup: null,
@@ -20,31 +22,51 @@ const STATE = {
   },
   baseTileLayers: {},
   currentBaseLayer: null,
-  layerVisibility: {
-    radar: true,
-    satellite: true,
-    lightning: true,
-    tracking: true
-  },
+  layerVisibility: { radar: true, satellite: false, lightning: true, tracking: true },
   currentNowcastData: null,
   regionsData: [],
   searchedLocation: null,
   searchedAssessment: null,
-  activeSuggestionIdx: -1
+  lastAlertCount: 0
 };
 
 const TIMELINE_STEPS = [
-  { offset_min: -60, label: "-60m", type: "observed" },
-  { offset_min: -45, label: "-45m", type: "observed" },
-  { offset_min: -30, label: "-30m", type: "observed" },
-  { offset_min: -15, label: "-15m", type: "observed" },
-  { offset_min: 0,   label: "T-0 NOW", type: "observed" },
-  { offset_min: 15,  label: "+15m", type: "nowcasted" },
-  { offset_min: 30,  label: "+30m MAX", type: "nowcasted" },
-  { offset_min: 45,  label: "+45m", type: "nowcasted" },
-  { offset_min: 60,  label: "+60m", type: "nowcasted" },
-  { offset_min: 90,  label: "+90m", type: "nowcasted" }
+  { offset_min: -60, label: "60 min ago" },
+  { offset_min: -45, label: "45 min ago" },
+  { offset_min: -30, label: "30 min ago" },
+  { offset_min: -15, label: "15 min ago" },
+  { offset_min: 0,   label: "Now" },
+  { offset_min: 15,  label: "Forecast, 15 min ahead" },
+  { offset_min: 30,  label: "Forecast, 30 min ahead" },
+  { offset_min: 45,  label: "Forecast, 45 min ahead" },
+  { offset_min: 60,  label: "Forecast, 60 min ahead" },
+  { offset_min: 90,  label: "Forecast, 90 min ahead" }
 ];
+
+const $ = (id) => document.getElementById(id);
+const setText = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+const icon = (name) => `<span class="icon">${name}</span>`;
+
+// Risk wording shared by every view, keyed by the model's thunderstorm_risk class
+const RISK = {
+  low:      { label: "Low risk",      title: "No storm expected",            safety: "If a storm develops",
+              summary: (r) => `Conditions are stable over ${r}. No thunderstorms or lightning expected in the next 90 minutes.` },
+  moderate: { label: "Moderate risk", title: "Rain and lightning possible",  safety: "If you hear thunder",
+              summary: (r) => `Showers are developing near ${r}. Isolated lightning is possible, keep an eye on the sky.` },
+  high:     { label: "High risk",     title: "Thunderstorm likely soon",     safety: "Stay safe",
+              summary: (r) => `Storms are building near ${r}. Lightning and heavy showers are likely within the hour.` },
+  severe:   { label: "Severe risk",   title: "Severe thunderstorm approaching", safety: "Stay safe now",
+              summary: (r) => `A strong storm is active over ${r}. Expect frequent lightning, gusty winds and heavy rain in the next 30 to 60 minutes.` }
+};
+
+function riskKey(pred) {
+  const k = String(pred?.thunderstorm_risk || "").toLowerCase();
+  if (RISK[k]) return k;
+  const p = pred?.thunderstorm_probability ?? 0;
+  return p >= 0.75 ? "severe" : p >= 0.5 ? "high" : p >= 0.25 ? "moderate" : "low";
+}
+
+const regionLabel = (nowcast) => (nowcast?.region_name || "the forecast area").split(" (")[0];
 
 // Safe JSON Fetch Helper
 async function fetchJsonSafe(url, options = {}) {
@@ -67,56 +89,28 @@ function getApiUrl(endpoint) {
   return endpoint;
 }
 
-/* ================= View Mode Switcher (Simple Citizen vs Advanced Radar) ================= */
+/* ================= View mode ================= */
 function initModeSwitch() {
-  const savedMode = localStorage.getItem("aerocast_view_mode") || "simple";
-  setMode(savedMode, false);
-
-  const btnCitizen = document.getElementById("btnCitizenMode");
-  const btnExpert = document.getElementById("btnExpertMode");
-
-  if (btnCitizen) {
-    btnCitizen.addEventListener("click", () => setMode("simple", true));
-  }
-  if (btnExpert) {
-    btnExpert.addEventListener("click", () => setMode("expert", true));
-  }
+  let saved = "simple";
+  try { saved = localStorage.getItem("aerocast_view_mode") || "simple"; } catch (e) {}
+  setMode(saved);
+  $("btnCitizenMode")?.addEventListener("click", () => setMode("simple"));
+  $("btnExpertMode")?.addEventListener("click", () => setMode("expert"));
 }
 
-function setMode(mode, notify = true) {
-  const isSimple = mode === "simple";
-  document.body.classList.remove("mode-simple", "mode-expert");
-  document.body.classList.add(isSimple ? "mode-simple" : "mode-expert");
-
-  const btnCitizen = document.getElementById("btnCitizenMode");
-  const btnExpert = document.getElementById("btnExpertMode");
-
-  if (btnCitizen && btnExpert) {
-    if (isSimple) {
-      btnCitizen.classList.add("active");
-      btnExpert.classList.remove("active");
-    } else {
-      btnExpert.classList.add("active");
-      btnCitizen.classList.remove("active");
-    }
-  }
-
-  try {
-    localStorage.setItem("aerocast_view_mode", isSimple ? "simple" : "expert");
-  } catch (e) {}
-
-  if (notify) {
-    if (isSimple) {
-      showToast("Simple Citizen View: plain-English warnings & safety advice", "info");
-    } else {
-      showToast("Advanced Radar View: Doppler soundings & AI microphysics", "info");
-    }
-  }
+function setMode(mode) {
+  const simple = mode !== "expert";
+  document.body.classList.toggle("mode-simple", simple);
+  document.body.classList.toggle("mode-expert", !simple);
+  $("btnCitizenMode")?.classList.toggle("active", simple);
+  $("btnExpertMode")?.classList.toggle("active", !simple);
+  try { localStorage.setItem("aerocast_view_mode", simple ? "simple" : "expert"); } catch (e) {}
 }
 
-/* ================= Application Startup ================= */
+/* ================= Startup ================= */
+document.fonts?.load('18px "Material Symbols Outlined"', "bolt").then(() => document.documentElement.classList.add("icons-ready"));
+
 document.addEventListener("DOMContentLoaded", async () => {
-  startLiveClocks();
   initModeSwitch();
   initMap();
   setupEventListeners();
@@ -126,61 +120,48 @@ document.addEventListener("DOMContentLoaded", async () => {
   await fetchAndRenderData();
 });
 
-/* ================= 1. Leaflet GIS Map Initialization ================= */
+/* ================= Map ================= */
 function initMap() {
-  if (typeof L === "undefined") {
-    setTimeout(initMap, 250);
-    return;
-  }
+  if (typeof L === "undefined") { setTimeout(initMap, 250); return; }
   if (STATE.map) return;
 
-  const mapEl = document.getElementById("gisMap");
-  if (!mapEl) return;
+  STATE.map = L.map("gisMap", { center: [17.3850, 78.4867], zoom: 9, zoomControl: false });
+  STATE.map.attributionControl.setPrefix(false);
+  L.control.zoom({ position: "bottomright" }).addTo(STATE.map);
+  L.control.scale({ position: "bottomright", imperial: false, maxWidth: 120 }).addTo(STATE.map);
 
-  STATE.map = L.map("gisMap", {
-    center: [17.3850, 78.4867],
-    zoom: 9,
-    zoomControl: true,
-    attributionControl: false
+  // Radar sweep sits above the basemap but under the radar image
+  STATE.map.createPane("sweepPane").style.zIndex = 350;
+
+  STATE.map.on("mousemove", (e) => {
+    const { lat, lng } = e.latlng;
+    setText("mapCoords", `${Math.abs(lat).toFixed(3)}° ${lat >= 0 ? "N" : "S"}  ${Math.abs(lng).toFixed(3)}° ${lng >= 0 ? "E" : "W"}`);
   });
+  STATE.map.on("zoomend", sizeRadarSweep);
 
-  // Google Maps base layers & Dark radar tiles
+  const bar = $("legendBar");
+  if (bar) bar.style.background = legendGradient();
+
+  const g = (lyr) => L.tileLayer(`https://{s}.google.com/vt/lyrs=${lyr}&x={x}&y={y}&z={z}`, { maxZoom: 20, subdomains: ["mt0", "mt1", "mt2", "mt3"], attribution: "Google" });
+  const esri = (name) => L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/${name}/MapServer/tile/{z}/{y}/{x}`, { maxZoom: 16, attribution: "Esri" });
   STATE.baseTileLayers = {
-    google_hybrid: L.tileLayer("https://{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}", {
-      maxZoom: 20,
-      subdomains: ["mt0", "mt1", "mt2", "mt3"]
-    }),
-    google_streets: L.tileLayer("https://{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}", {
-      maxZoom: 20,
-      subdomains: ["mt0", "mt1", "mt2", "mt3"]
-    }),
-    google_terrain: L.tileLayer("https://{s}.google.com/vt/lyrs=p&x={x}&y={y}&z={z}", {
-      maxZoom: 20,
-      subdomains: ["mt0", "mt1", "mt2", "mt3"]
-    }),
-    google_sat: L.tileLayer("https://{s}.google.com/vt/lyrs=s&x={x}&y={y}&z={z}", {
-      maxZoom: 20,
-      subdomains: ["mt0", "mt1", "mt2", "mt3"]
-    }),
-    carto_dark: L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-      maxZoom: 19,
-      subdomains: "abcd"
-    }),
-    osm: L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 19
-    })
+    dark: L.layerGroup([esri("World_Dark_Gray_Base"), esri("World_Dark_Gray_Reference")]),
+    google_streets: g("m"),
+    google_hybrid: g("y"),
+    google_terrain: g("p"),
+    osm: L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" })
   };
+  STATE.currentBaseLayer = STATE.baseTileLayers.dark.addTo(STATE.map);
+  document.querySelector(".map-card")?.classList.add("base-dark");
 
-  STATE.currentBaseLayer = STATE.baseTileLayers.google_hybrid;
-  STATE.currentBaseLayer.addTo(STATE.map);
-
+  STATE.layers.stationGroup = L.layerGroup().addTo(STATE.map);
   STATE.layers.lightningGroup = L.layerGroup().addTo(STATE.map);
   STATE.layers.stormCellsGroup = L.layerGroup().addTo(STATE.map);
   STATE.layers.trajectoryGroup = L.layerGroup().addTo(STATE.map);
   STATE.layers.searchedAreaGroup = L.layerGroup().addTo(STATE.map);
 }
 
-/* ================= 2. Data Fetching & Sync ================= */
+/* ================= Data ================= */
 async function loadRegions() {
   const data = await fetchJsonSafe(getApiUrl("/api/regions"));
   if (data && Array.isArray(data) && data.length > 0) {
@@ -200,36 +181,31 @@ async function loadRegions() {
 }
 
 async function fetchAndRenderData() {
-  const step = TIMELINE_STEPS[STATE.timeOffsetIdx];
-  const offset = step ? step.offset_min : 0;
+  const offset = TIMELINE_STEPS[STATE.timeOffsetIdx]?.offset_min ?? 0;
   const regionId = STATE.currentRegion;
 
-  // 1. Fetch nowcast
-  let nowcast = await fetchJsonSafe(getApiUrl(`/api/nowcast?region=${regionId}&time_offset=${offset}`));
-  if (!nowcast) {
-    nowcast = generateFallbackNowcast(regionId, offset);
-  }
+  const [nowcastRes, radarRes, satRes] = await Promise.all([
+    fetchJsonSafe(getApiUrl(`/api/nowcast?region=${regionId}&time_offset=${offset}`)),
+    fetchJsonSafe(getApiUrl(`/api/radar-grid?region=${regionId}&time_offset=${offset}`)),
+    STATE.layerVisibility.satellite ? fetchJsonSafe(getApiUrl(`/api/satellite-grid?region=${regionId}&time_offset=${offset}`)) : null
+  ]);
+
+  const nowcast = nowcastRes || generateFallbackNowcast(regionId, offset);
+  const radarGrid = radarRes?.grid ? radarRes : generateFallbackRadarGrid(regionId, offset);
   STATE.currentNowcastData = nowcast;
 
-  // 2. Fetch radar grid
-  let radarGrid = await fetchJsonSafe(getApiUrl(`/api/radar-grid?region=${regionId}&time_offset=${offset}`));
-  if (!radarGrid || !radarGrid.color_matrix_rgba) {
-    radarGrid = generateFallbackRadarGrid(regionId, offset);
-  }
-
-  renderTelemetry(nowcast);
   renderMapOverlays(radarGrid, nowcast);
+  renderSatellite(satRes);
   updateTimelineDisplay();
+  renderStatus(nowcast);
+  renderDetails(nowcast);
+  renderAlerts(nowcast);
+  updateFeedLinks();
+  updateLiveWeather(nowcast);
 
-  // Re-assess searched area if active
   if (STATE.searchedLocation) {
-    await fetchAndRenderSearchedAreaThreat(
-      STATE.searchedLocation.lat,
-      STATE.searchedLocation.lon,
-      STATE.searchedLocation.name,
-      STATE.searchedLocation.category,
-      false
-    );
+    const s = STATE.searchedLocation;
+    await fetchAndRenderSearchedAreaThreat(s.lat, s.lon, s.name, s.category, false);
   }
 }
 
@@ -258,8 +234,11 @@ function generateFallbackRadarGrid(regionId, offset) {
   const stormCenterC = Math.floor(cols * 0.45 + (dx / lonSpan) * cols);
 
   const matrix = [];
+  const grid = [];
   for (let r = 0; r < rows; r++) {
     const row = [];
+    const dbzRow = [];
+    grid.push(dbzRow);
     for (let c = 0; c < cols; c++) {
       const dist = Math.sqrt(Math.pow(r - stormCenterR, 2) + Math.pow(c - stormCenterC, 2));
       let dbz = 0;
@@ -268,6 +247,7 @@ function generateFallbackRadarGrid(regionId, offset) {
       } else if (dist < 22) {
         dbz = Math.max(0, 32.0 - (dist - 14) * 3.5);
       }
+      dbzRow.push(dbz);
 
       let rgba = [0, 0, 0, 0];
       if (dbz >= 55) rgba = [217, 70, 239, 210];       // Magenta / Purple (Hail)
@@ -285,6 +265,7 @@ function generateFallbackRadarGrid(regionId, offset) {
     rows: rows,
     cols: cols,
     bounds: [center[0] - latSpan / 2, center[1] - lonSpan / 2, center[0] + latSpan / 2, center[1] + lonSpan / 2],
+    grid: grid,
     color_matrix_rgba: matrix
   };
 }
@@ -537,624 +518,552 @@ function generateFallbackNowcast(regionId, offset) {
   };
 }
 
-/* ================= 3. Telemetry & Tactical HUD Rendering ================= */
-async function renderTelemetry(nowcast) {
-  if (!nowcast || !nowcast.nowcasts) return;
-  const pred = nowcast.nowcasts[STATE.selectedLead] || nowcast.nowcasts["30m"];
-  const obs = nowcast.observation || {};
+/* ================= Status column ================= */
+function renderStatus(nowcast) {
+  const preds = nowcast?.nowcasts || {};
+  const pred = preds[STATE.selectedLead] || preds["30m"];
   if (!pred) return;
 
-  const prob = pred.thunderstorm_probability ?? 0.95;
-  const probPct = Math.round(prob * 100);
-  const dbz = pred.expected_max_dbz || obs.max_reflectivity_dbz || 55.0;
-  const regionName = nowcast.region_name || "Forecast Corridor";
-  const isJump = (obs.lightning_jump_sigma ?? 1.5) >= 2.0;
-  const cell = (nowcast.active_cells && nowcast.active_cells[0]) || { cell_id: `CELL #${(nowcast.region_id || 'TC').substring(0,3).toUpperCase()}-904`, max_reflectivity_dbz: dbz };
-  const flashRate = obs.flash_rate_per_min || 24;
+  const key = riskKey(pred);
+  const r = RISK[key];
+  const region = regionLabel(nowcast);
 
-  // 1. Top Hero Alert Bar
-  const heroCellTitle = document.getElementById("heroCellTitle");
-  const heroSurgeProb = document.getElementById("heroSurgeProb");
-  const heroLeadTime = document.getElementById("heroLeadTime");
-  const heroCape = document.getElementById("heroCape");
-  const heroVil = document.getElementById("heroVil");
+  const card = $("statusCard");
+  if (card) card.dataset.level = key;
+  setText("statusLevel", r.label);
+  setText("statusTitle", r.title);
+  setText("statusRegion", region);
+  setText("statusSummary", r.summary(region));
+  setText("safetyTitle", r.safety);
 
-  if (heroCellTitle) heroCellTitle.textContent = `${(cell.cell_id || 'CELL #TC-904').toUpperCase()} CONVECTIVE ERUPTION`;
-  if (heroSurgeProb) heroSurgeProb.textContent = `${probPct}%`;
-  if (heroLeadTime) heroLeadTime.textContent = `T-00:${pred.lead_time_minutes || 32}m`;
-  if (heroCape) heroCape.textContent = `${Math.round(obs.cape_j_kg || 2650)} J/kg`;
-  if (heroVil) heroVil.textContent = `${(obs.vil_kg_m2 || 42.0).toFixed(1)} kg/m²`;
+  const step = TIMELINE_STEPS[STATE.timeOffsetIdx];
+  setText("statusUpdated", step.offset_min === 0
+    ? `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+    : step.label);
 
-  // 2. Floating Live Map HUD
-  const hudCellId = document.getElementById("hudCellId");
-  const hudCellType = document.getElementById("hudCellType");
-  const hudCellSector = document.getElementById("hudCellSector");
-  const hudMaxDbz = document.getElementById("hudMaxDbz");
-  const hudEchoTop = document.getElementById("hudEchoTop");
-  const hudLightningRate = document.getElementById("hudLightningRate");
-  const hudLightningDelta = document.getElementById("hudLightningDelta");
-  const hudJumpStatus = document.getElementById("hudJumpStatus");
-  const hudJumpLead = document.getElementById("hudJumpLead");
-  const hudRadarStation = document.getElementById("hudRadarStation");
+  // When is the chance highest?
+  const leads = ["30m", "60m", "90m"].filter(k => preds[k]);
+  const peak = leads.reduce((a, b) => (preds[b].thunderstorm_probability > preds[a].thunderstorm_probability ? b : a), leads[0]);
+  const peakProb = preds[peak]?.thunderstorm_probability ?? 0;
+  setText("statusEta", key === "low"
+    ? "Clear for the next 90 minutes"
+    : `Highest chance in about ${preds[peak].lead_time_minutes} min (${Math.round(peakProb * 100)}%)`);
 
-  if (hudCellId) hudCellId.textContent = cell.cell_id || "Cell #TC-904";
-  if (hudCellType) hudCellType.textContent = dbz >= 55 ? "SUPERCELL" : dbz >= 45 ? "MULTICELL" : "CONVECTIVE";
-  if (hudCellSector) hudCellSector.textContent = `${regionName} Convective Corridor`;
-  if (hudMaxDbz) hudMaxDbz.textContent = `${dbz.toFixed(1)}`;
-  if (hudEchoTop) hudEchoTop.textContent = `${(obs.echo_top_km || 15.2).toFixed(1)}`;
-  if (hudLightningRate) hudLightningRate.textContent = `${Math.round(flashRate * 3.2)}`;
-  if (hudLightningDelta) hudLightningDelta.textContent = isJump ? `(+310%)` : `(+45%)`;
-  if (hudJumpStatus) hudJumpStatus.textContent = isJump ? "TRIGGERED" : "MONITORING";
-  if (hudJumpLead) hudJumpLead.textContent = `T-${pred.lead_time_minutes || 32}m Lead`;
-  if (hudRadarStation) hudRadarStation.textContent = `DOPPLER RADAR: ${regionName.toUpperCase()}`;
-
-  // 3. Analytics Microphysics Grid
-  const surgeAccelVal = document.getElementById("surgeAccelVal");
-  const peakFlashRate = document.getElementById("peakFlashRate");
-  const icCgRatio = document.getElementById("icCgRatio");
-  const cgNegPct = document.getElementById("cgNegPct");
-  const cgPosPct = document.getElementById("cgPosPct");
-  const updraftVel = document.getElementById("updraftVel");
-  const vilDensity = document.getElementById("vilDensity");
-  const dcapeVal = document.getElementById("dcapeVal");
-  const dcapeBar = document.getElementById("dcapeBar");
-
-  const calcUpdraft = (14 + ((obs.cape_j_kg || 2650) / 4000) * 18).toFixed(1);
-  const calcVilDensity = (2.2 + ((obs.vil_kg_m2 || 42.0) / 60) * 2.5).toFixed(2);
-  const calcDcape = Math.round(500 + ((obs.cape_j_kg || 2650) / 4000) * 850);
-
-  if (surgeAccelVal) surgeAccelVal.textContent = isJump ? `+58 strikes/min²` : `+18 strikes/min²`;
-  if (peakFlashRate) peakFlashRate.textContent = `PEAK: ${Math.round(flashRate * 3.2)} fl/min`;
-  if (icCgRatio) icCgRatio.textContent = "4.2 : 1.0";
-  if (cgNegPct) cgNegPct.textContent = "-CG: 86%";
-  if (cgPosPct) cgPosPct.textContent = "+CG: 14%";
-  if (updraftVel) updraftVel.textContent = calcUpdraft;
-  if (vilDensity) vilDensity.textContent = calcVilDensity;
-  if (dcapeVal) dcapeVal.textContent = `${calcDcape} J/kg (${calcDcape > 1000 ? 'Severe Microburst Risk' : 'Moderate Downburst Risk'})`;
-  if (dcapeBar) dcapeBar.style.width = `${Math.min(100, Math.round((calcDcape / 1500) * 100))}%`;
-
-  // 4. Citizen Warning Card
-  renderCitizenHeroCard(nowcast, pred);
-
-  // 5. Update Citizen Live Ground Weather Card
-  await updateCitizenLiveGroundWeather(nowcast);
+  // Next 90 minutes rows
+  const rows = $("horizonRows");
+  if (rows) {
+    rows.innerHTML = leads.map(k => {
+      const p = preds[k];
+      const pct = Math.round((p.thunderstorm_probability ?? 0) * 100);
+      return `<div class="horizon-row" data-level="${riskKey(p)}">
+        <span class="when">${p.lead_time_minutes} min</span>
+        <span class="bar"><span class="fill" style="width:${pct}%"></span></span>
+        <span class="pct">${pct}%</span>
+      </div>`;
+    }).join("");
+  }
+  const speed = pred.storm_speed_kmh;
+  setText("stormMotion", speed ? `Moving ${pred.storm_direction_cardinal || ""} at ${Math.round(speed)} km/h` : "");
 }
 
-// Live Ground Weather Card Synchronizer
-async function updateCitizenLiveGroundWeather(nowcast) {
-  const cTemp = document.getElementById("citizenTemp");
-  const cFeels = document.getElementById("citizenFeelsLike");
-  const cCond = document.getElementById("citizenCondition");
-  const cIcon = document.getElementById("citizenWeatherIcon");
-  const cHum = document.getElementById("citizenHumidity");
-  const cWind = document.getElementById("citizenWind");
-  const cPres = document.getElementById("citizenPressure");
-  const cLtg = document.getElementById("citizenLightning");
-  const cLoc = document.getElementById("citizenStationLocation");
-  const cTime = document.getElementById("citizenObsTimestamp");
-
-  if (!cTemp) return;
-
+async function updateLiveWeather(nowcast) {
   const obs = nowcast.observation || {};
-  const regName = nowcast.region_name || "Regional Station";
-  const strikes = (nowcast.recent_lightning_strikes && nowcast.recent_lightning_strikes.length) || Math.round((obs.flash_count_15min || 15) / 3);
+  const region = regionLabel(nowcast);
+  const strikes = nowcast.recent_lightning_strikes?.length ?? Math.round((obs.flash_count_15min || 0) / 3);
 
-  // Initial defaults from nowcast
-  let tempC = obs.surface_temp_c || 28.0;
-  let humPct = Math.round(obs.rh_850hpa_pct || 72);
-  let feelsC = Math.round((tempC + (humPct > 60 ? (humPct - 60) * 0.1 : 0)) * 10) / 10;
-  let conditionText = obs.max_reflectivity_dbz >= 50 ? "Severe Thunderstorm" : obs.max_reflectivity_dbz >= 35 ? "Rain Showers & Thunder" : humPct >= 80 ? "Humid / Overcast" : "Partly Cloudy";
-  let iconCode = obs.max_reflectivity_dbz >= 45 ? "11d" : obs.max_reflectivity_dbz >= 25 ? "10d" : humPct >= 75 ? "04d" : "02d";
-  let windSpeedKmh = 12.5;
-  let pressureHpa = 1012;
+  // Defaults derived from the nowcast, replaced by live observations when available
+  let w = {
+    temperature_c: obs.surface_temp_c ?? 28,
+    humidity_pct: Math.round(obs.rh_850hpa_pct ?? 72),
+    wind_speed_kmh: 12,
+    pressure_hpa: 1012,
+    condition: obs.max_reflectivity_dbz >= 50 ? "Thunderstorm" : obs.max_reflectivity_dbz >= 35 ? "Rain showers" : "Partly cloudy",
+    icon_code: obs.max_reflectivity_dbz >= 45 ? "11d" : obs.max_reflectivity_dbz >= 25 ? "10d" : "02d",
+    city_name: region
+  };
+  w.feels_like_c = w.temperature_c;
 
-  if (cLoc) cLoc.innerText = `${regName} Doppler Radar Corridor`;
-  if (cTime) cTime.innerText = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-  // Fetch live in-situ weather for region center
-  const regObj = STATE.regionsData.find(r => r.id === STATE.currentRegion);
-  if (regObj && regObj.center) {
-    const [cLat, cLon] = regObj.center;
-    let liveData = await fetchJsonSafe(getApiUrl(`/api/live-weather?lat=${cLat}&lon=${cLon}`));
-    if (!liveData) {
-      try {
-        const owm = await fetchJsonSafe(`https://api.openweathermap.org/data/2.5/weather?lat=${cLat}&lon=${cLon}&appid=6fd95f47f4586bd267deccc0834fa5fa&units=metric`);
-        if (owm && owm.main) {
-          liveData = {
+  const reg = STATE.regionsData.find(r => r.id === STATE.currentRegion);
+  if (reg?.center) {
+    STATE.liveWeatherCache = STATE.liveWeatherCache || {};
+    let live = STATE.liveWeatherCache[reg.id];
+    if (!live) {
+      const [lat, lon] = reg.center;
+      live = await fetchJsonSafe(getApiUrl(`/api/live-weather?lat=${lat}&lon=${lon}`));
+      if (!live) {
+        const owm = await fetchJsonSafe(`https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lon}&appid=6fd95f47f4586bd267deccc0834fa5fa&units=metric`);
+        if (owm?.main) {
+          const d = owm.weather?.[0]?.description || "clear";
+          live = {
             temperature_c: owm.main.temp,
-            feels_like_c: owm.main.feels_like || owm.main.temp,
+            feels_like_c: owm.main.feels_like ?? owm.main.temp,
             humidity_pct: owm.main.humidity,
             pressure_hpa: owm.main.pressure,
             wind_speed_kmh: (owm.wind?.speed || 0) * 3.6,
-            condition: owm.weather?.[0]?.description ? (owm.weather[0].description.charAt(0).toUpperCase() + owm.weather[0].description.slice(1)) : "Clear",
+            condition: d.charAt(0).toUpperCase() + d.slice(1),
             icon_code: owm.weather?.[0]?.icon || "01d",
-            city_name: owm.name || regName
+            city_name: owm.name
           };
         }
-      } catch (e) {}
-    }
-
-    if (liveData) {
-      tempC = liveData.temperature_c;
-      feelsC = liveData.feels_like_c;
-      humPct = liveData.humidity_pct;
-      pressureHpa = liveData.pressure_hpa || 1012;
-      windSpeedKmh = liveData.wind_speed_kmh || 12.0;
-      conditionText = liveData.condition || conditionText;
-      iconCode = liveData.icon_code || iconCode;
-      if (cLoc && liveData.city_name) {
-        cLoc.innerText = `${liveData.city_name} (${regName})`;
       }
+      if (live) STATE.liveWeatherCache[reg.id] = live;
     }
+    if (live) w = { ...w, ...Object.fromEntries(Object.entries(live).filter(([, v]) => v != null)) };
   }
 
-  if (cTemp) cTemp.innerText = `${tempC.toFixed(1)}°C`;
-  if (cFeels) cFeels.innerText = `Feels ${feelsC.toFixed(1)}°C`;
-  if (cCond) cCond.innerText = conditionText;
-  if (cIcon) cIcon.src = `https://openweathermap.org/img/wn/${iconCode}@2x.png`;
-  if (cHum) cHum.innerText = `${humPct}%`;
-  if (cWind) cWind.innerText = `${windSpeedKmh.toFixed(1)} km/h`;
-  if (cPres) cPres.innerText = `${pressureHpa} hPa`;
-  if (cLtg) cLtg.innerText = `${strikes} strikes`;
+  setText("citizenTemp", `${Math.round(w.temperature_c)}°C`);
+  setText("citizenFeelsLike", `feels ${Math.round(w.feels_like_c ?? w.temperature_c)}°`);
+  setText("citizenCondition", w.condition);
+  setText("citizenHumidity", `${Math.round(w.humidity_pct)}%`);
+  setText("citizenWind", `${Math.round(w.wind_speed_kmh)} km/h`);
+  setText("citizenPressure", `${Math.round(w.pressure_hpa)} hPa`);
+  setText("citizenLightning", `${strikes} ${strikes === 1 ? "strike" : "strikes"}`);
+  setText("citizenStationLocation", `Ground station near ${w.city_name || region}`);
+  setText("citizenObsTimestamp", new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  const img = $("citizenWeatherIcon");
+  if (img) { img.src = `https://openweathermap.org/img/wn/${w.icon_code}@2x.png`; img.alt = w.condition; }
 }
 
-/* ================= Citizen Hero Warning Card Rendering ================= */
-function renderCitizenHeroCard(nowcast, pred) {
-  const heroCard = document.getElementById("citizenHeroCard");
-  const iconBox = document.getElementById("citizenStatusIconBox");
-  const icon = document.getElementById("citizenStatusIcon");
-  const title = document.getElementById("citizenStatusTitle");
-  const etaText = document.getElementById("citizenEtaText");
-  const summaryText = document.getElementById("citizenSummaryText");
+/* ================= Detailed view ================= */
+function renderDetails(nowcast) {
+  const obs = nowcast.observation || {};
+  const preds = nowcast.nowcasts || {};
+  const pred = preds[STATE.selectedLead] || preds["30m"] || {};
+  const cell = nowcast.active_cells?.[0];
+  const fmt = (v, d = 0) => (v == null || isNaN(v) ? "--" : Number(v).toFixed(d));
+  const cape = obs.cape_j_kg, vil = obs.vil_kg_m2;
+  const jump = obs.lightning_jump_sigma;
 
-  if (!heroCard) return;
+  setText("dMaxDbz", fmt(obs.max_reflectivity_dbz, 1));
+  setText("dEchoTop", fmt(obs.echo_top_km, 1));
+  setText("dCtt", fmt(obs.cloud_top_temp_c, 1));
+  setText("dFlash", fmt(obs.flash_rate_per_min, 0));
+  setText("dJump", fmt(jump, 1));
+  setText("dJumpNote", jump >= 2 ? "σ, jump detected" : "σ, below 2σ threshold");
+  $("dJump")?.closest(".stat")?.classList.toggle("flag", jump >= 2);
+  setText("dCape", cape == null ? "--" : Math.round(cape).toLocaleString("en-IN"));
+  setText("dCin", fmt(obs.cin_j_kg, 0));
+  setText("dLi", fmt(obs.lifted_index, 1));
+  setText("dVil", fmt(vil, 1));
+  // Rough physical estimates from CAPE and VIL
+  setText("dUpdraft", cape == null ? "--" : (14 + (cape / 4000) * 18).toFixed(1));
+  setText("dVilDensity", vil == null ? "--" : (2.2 + (vil / 60) * 2.5).toFixed(2));
+  setText("dDcape", cape == null ? "--" : Math.round(500 + (cape / 4000) * 850).toLocaleString("en-IN"));
 
-  const prob = pred.thunderstorm_probability ?? 0.95;
-  const regionName = nowcast.region_name || "the forecast area";
-  const dbz = pred.expected_max_dbz || 60;
+  const parts = [];
+  if (cell) parts.push(`Cell ${cell.cell_id}, ${cell.area_sq_km ? Math.round(cell.area_sq_km) + " km², " : ""}${cell.severity || ""}`.replace(/, $/, ""));
+  if (pred.storm_speed_kmh) parts.push(`moving ${pred.storm_direction_cardinal} at ${Math.round(pred.storm_speed_kmh)} km/h`);
+  setText("detailsSubtitle", parts.length ? parts.join(", ") : "No active storm cell");
+}
 
-  if (prob >= 0.70 || dbz >= 50) {
-    heroCard.className = "card citizen-hero-card severe";
-    if (iconBox) {
-      iconBox.style.background = "rgba(239, 68, 68, 0.18)";
-      iconBox.style.color = "#ef4444";
-    }
-    if (icon) icon.className = "fa-solid fa-triangle-exclamation";
-    if (title) title.innerText = "DANGER: Severe Thunderstorm Approaching";
-    if (summaryText) {
-      summaryText.innerHTML = `Severe storm core active over <strong>${regionName}</strong>. High probability of dangerous lightning, strong wind gusts (60-80 km/h), and localized heavy downpours over the next 30 to 60 minutes.`;
-    }
-    if (etaText) etaText.innerText = "Storm arriving in ~25 min";
-  } else if (prob >= 0.35) {
-    heroCard.className = "card citizen-hero-card moderate";
-    if (iconBox) {
-      iconBox.style.background = "rgba(245, 158, 11, 0.18)";
-      iconBox.style.color = "#f59e0b";
-    }
-    if (icon) icon.className = "fa-solid fa-cloud-bolt";
-    if (title) title.innerText = "CAUTION: Rain & Lightning Developing";
-    if (summaryText) {
-      summaryText.innerHTML = `Moderate convective shower activity building near <strong>${regionName}</strong>. Localized rain and isolated lightning expected.`;
-    }
-    if (etaText) etaText.innerText = "Showers within ~45 min";
-  } else {
-    heroCard.className = "card citizen-hero-card stable";
-    if (iconBox) {
-      iconBox.style.background = "rgba(16, 185, 129, 0.18)";
-      iconBox.style.color = "#10b981";
-    }
-    if (icon) icon.className = "fa-solid fa-circle-check";
-    if (title) title.innerText = "ALL CLEAR: Atmospheric Conditions Stable";
-    if (summaryText) {
-      summaryText.innerHTML = `Atmospheric conditions are stable across <strong>${regionName}</strong>. No severe rain squalls or lightning threats detected.`;
-    }
-    if (etaText) etaText.innerText = "No storm detected";
+function updateFeedLinks() {
+  const q = `?region=${STATE.currentRegion}&time_offset=${TIMELINE_STEPS[STATE.timeOffsetIdx].offset_min}`;
+  const cap = $("linkCapXml"), geo = $("linkGeoJson");
+  if (cap) cap.href = getApiUrl(`/api/alerts/cap.xml${q}`);
+  if (geo) geo.href = getApiUrl(`/api/alerts/geojson${q}`);
+}
+
+/* ================= Alerts ================= */
+const SEVERITY_LEVEL = { Minor: "low", Moderate: "moderate", Severe: "high", Extreme: "severe" };
+
+function renderAlerts(nowcast) {
+  let alerts = nowcast.active_alerts;
+  if (!Array.isArray(alerts)) {
+    // Static hosting: build a warning from the nowcast itself
+    const pred = nowcast.nowcasts?.["30m"];
+    const key = riskKey(pred);
+    alerts = (key === "severe" || key === "high") ? [{
+      severity: key === "severe" ? "Extreme" : "Severe",
+      headline: `${RISK[key].title} for ${regionLabel(nowcast)}`,
+      lead_time_minutes: pred.lead_time_minutes,
+      storm_intensity: `${Math.round(pred.expected_max_dbz)} dBZ peak reflectivity`,
+      affected_zones: [regionLabel(nowcast)],
+      expected_hazards: ["Frequent cloud-to-ground lightning", "Heavy rain, over 35 mm/h in places", "Gusty winds up to 80 km/h"],
+      safety_instructions: ["Go inside a sturdy building or a closed car", "Avoid open fields, terraces, water and metal structures", "Unplug sensitive electrical appliances"]
+    }] : [];
   }
+
+  const badge = $("alertCountBadge");
+  if (badge) { badge.textContent = alerts.length; badge.classList.toggle("on", alerts.length > 0); }
+  if (STATE.audioEnabled && alerts.length > STATE.lastAlertCount) playAlertAudio();
+  STATE.lastAlertCount = alerts.length;
+
+  const list = $("alertsList");
+  if (!list) return;
+  if (!alerts.length) {
+    list.innerHTML = `<div class="empty">${icon("check_circle")}No active warnings for ${escapeHtml(regionLabel(nowcast))}</div>`;
+    return;
+  }
+  const li = (arr) => (arr || []).map(x => `<li>${escapeHtml(x)}</li>`).join("");
+  list.innerHTML = alerts.map(a => `
+    <article class="alert-item" data-level="${SEVERITY_LEVEL[a.severity] || "high"}">
+      <span class="risk-chip"><span class="dot"></span>${escapeHtml(a.severity)}</span>
+      <h3>${escapeHtml(a.headline)}</h3>
+      <p class="caption">${a.lead_time_minutes ? `Lead time ${a.lead_time_minutes} min` : ""}${a.storm_intensity ? ` · ${escapeHtml(a.storm_intensity)}` : ""}</p>
+      ${a.affected_zones?.length ? `<div class="zones">${a.affected_zones.map(z => `<span>${escapeHtml(z)}</span>`).join("")}</div>` : ""}
+      ${a.expected_hazards?.length ? `<h4>Expected</h4><ul>${li(a.expected_hazards)}</ul>` : ""}
+      ${a.safety_instructions?.length ? `<h4>What to do</h4><ul>${li(a.safety_instructions)}</ul>` : ""}
+    </article>`).join("");
 }
 
-/* ================= 4. Map Overlays (Radar Canvas, Lightning, Cells, Trajectory) ================= */
+/* ================= Map overlays ================= */
+// Radar palette, dBZ → RGBA. Weak echoes fade out; cores run yellow → red → magenta → white (hail).
+const RADAR_STOPS = [
+  [8,  [ 60, 140, 210,   0]],
+  [15, [ 70, 150, 220, 110]],
+  [25, [ 50, 190, 190, 150]],
+  [33, [ 70, 195, 110, 175]],
+  [40, [235, 210,  60, 200]],
+  [46, [245, 145,  40, 215]],
+  [52, [228,  60,  60, 225]],
+  [60, [205,  45, 150, 235]],
+  [68, [245, 225, 255, 245]]
+];
+// Storm colours on the dark map (fixed, independent of the page theme)
+const MAP_RISK = { low: "#4cc38a", moderate: "#e8b339", high: "#f0883e", severe: "#e5484d" };
+
+function radarColor(dbz) {
+  if (!(dbz > RADAR_STOPS[0][0])) return null;
+  for (let i = 1; i < RADAR_STOPS.length; i++) {
+    const [d1, c1] = RADAR_STOPS[i];
+    if (dbz <= d1) {
+      const [d0, c0] = RADAR_STOPS[i - 1];
+      const t = (dbz - d0) / (d1 - d0);
+      return c0.map((v, k) => Math.round(v + (c1[k] - v) * t));
+    }
+  }
+  return RADAR_STOPS[RADAR_STOPS.length - 1][1];
+}
+
+function legendGradient() {
+  // Legend spans 15–65 dBZ so its evenly spaced ticks line up
+  const stops = [];
+  for (let d = 15; d <= 65; d += 2.5) {
+    const [r, g, b] = radarColor(d);
+    stops.push(`rgb(${r},${g},${b}) ${((d - 15) / 50 * 100).toFixed(1)}%`);
+  }
+  return `linear-gradient(90deg, ${stops.join(", ")})`;
+}
+
+// Bilinear-upsample the dBZ grid before colouring, so storms read as smooth weather, not pixels
+function renderRadarImage({ rows, cols, grid }) {
+  const S = 6, W = cols * S, H = rows * S;
+  const canvas = document.createElement("canvas");
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(W, H);
+  for (let y = 0; y < H; y++) {
+    const gy = Math.min(rows - 1, Math.max(0, (H - 1 - y) / S - 0.5)); // grid row 0 is the southern edge
+    const r0 = Math.floor(gy), r1 = Math.min(rows - 1, r0 + 1), ty = gy - r0;
+    for (let x = 0; x < W; x++) {
+      const gx = Math.min(cols - 1, Math.max(0, x / S - 0.5));
+      const c0 = Math.floor(gx), c1 = Math.min(cols - 1, c0 + 1), tx = gx - c0;
+      const top = grid[r0][c0] * (1 - tx) + grid[r0][c1] * tx;
+      const bot = grid[r1][c0] * (1 - tx) + grid[r1][c1] * tx;
+      const col = radarColor(top * (1 - ty) + bot * ty);
+      if (col) img.data.set(col, (y * W + x) * 4);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas.toDataURL();
+}
+
+// Forecast cone around a track: width grows with lead time
+function coneAround(points, leads) {
+  const lat0 = points[0][0] * Math.PI / 180, k = Math.cos(lat0);
+  const left = [], right = [];
+  points.forEach((p, i) => {
+    const a = points[Math.max(0, i - 1)], b = points[Math.min(points.length - 1, i + 1)];
+    const dx = (b[1] - a[1]) * k, dy = b[0] - a[0];
+    const len = Math.hypot(dx, dy) || 1;
+    const half = (2 + leads[i] * 0.12) / 111; // km → degrees of latitude
+    const nx = -dy / len * half, ny = dx / len * half;
+    left.push([p[0] + ny, p[1] + nx / k]);
+    right.push([p[0] - ny, p[1] - nx / k]);
+  });
+  return left.concat(right.reverse());
+}
+
+// Sweep is a CSS disc sized to the 150 km radar range at the current zoom
+function sizeRadarSweep() {
+  const m = STATE.layers.sweepMarker;
+  if (!m || !STATE.map) return;
+  const lat = m.getLatLng().lat;
+  const mPerPx = 40075016.686 * Math.cos(lat * Math.PI / 180) / Math.pow(2, STATE.map.getZoom() + 8);
+  const d = Math.round(2 * 150000 / mPerPx);
+  // Past ~3000px (zoomed far in) the disc is mostly off-screen, so skip it
+  const html = d > 3000 ? "" : `<div class="radar-sweep" style="width:${d}px;height:${d}px"></div>`;
+  m.setIcon(L.divIcon({ className: "", html, iconSize: [d, d], iconAnchor: [d / 2, d / 2] }));
+}
+
+function renderRadarStation() {
+  const group = STATE.layers.stationGroup;
+  if (!group) return;
+  group.clearLayers();
+  STATE.layers.sweepMarker = null;
+  const reg = STATE.regionsData.find(r => r.id === STATE.currentRegion);
+  if (!reg?.center) return;
+
+  [50, 100, 150].forEach(km => group.addLayer(L.circle(reg.center, {
+    radius: km * 1000, color: "#a9b8ff", weight: 1, opacity: 0.22, fill: false, dashArray: "2 6", interactive: false
+  })));
+  STATE.layers.sweepMarker = L.marker(reg.center, { pane: "sweepPane", interactive: false, keyboard: false, icon: L.divIcon({ className: "" }) });
+  group.addLayer(STATE.layers.sweepMarker);
+  sizeRadarSweep();
+  group.addLayer(L.marker(reg.center, {
+    icon: L.divIcon({ className: "", html: `<div class="station-dot"></div>`, iconSize: [10, 10], iconAnchor: [5, 5] })
+  }).bindTooltip(`<b>${escapeHtml(reg.dwr_station || "Doppler weather radar")}</b><br>150 km range`, { direction: "top" }));
+}
+
 function renderMapOverlays(radarData, nowcast) {
   if (!STATE.map) return;
+  renderRadarStation();
 
-  // 1. Doppler Radar Reflectivity Canvas
+  // 1. Radar
   if (STATE.layers.radarCanvas) {
     STATE.map.removeLayer(STATE.layers.radarCanvas);
     STATE.layers.radarCanvas = null;
   }
-
-  if (STATE.layerVisibility.radar && radarData && radarData.color_matrix_rgba) {
-    const bounds = radarData.bounds;
-    const leafletBounds = [
-      [bounds[0], bounds[1]],
-      [bounds[2], bounds[3]]
-    ];
-
-    const rows = radarData.rows;
-    const cols = radarData.cols;
-    const canvas = document.createElement("canvas");
-    canvas.width = cols;
-    canvas.height = rows;
-    const ctx = canvas.getContext("2d");
-    const imgData = ctx.createImageData(cols, rows);
-
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const rgba = radarData.color_matrix_rgba[rows - 1 - r][c];
-        const idx = (r * cols + c) * 4;
-        imgData.data[idx] = rgba[0];
-        imgData.data[idx + 1] = rgba[1];
-        imgData.data[idx + 2] = rgba[2];
-        imgData.data[idx + 3] = rgba[3];
-      }
-    }
-    ctx.putImageData(imgData, 0, 0);
-
-    const imageUrl = canvas.toDataURL();
-    STATE.layers.radarCanvas = L.imageOverlay(imageUrl, leafletBounds, {
-      opacity: 0.82,
-      interactive: false
-    }).addTo(STATE.map);
-    if (STATE.layers.radarCanvas.bringToFront) {
-      STATE.layers.radarCanvas.bringToFront();
-    }
+  if (STATE.layerVisibility.radar && radarData?.grid) {
+    const b = radarData.bounds;
+    STATE.layers.radarCanvas = L.imageOverlay(renderRadarImage(radarData), [[b[0], b[1]], [b[2], b[3]]], { opacity: 0.9, interactive: false }).addTo(STATE.map);
   }
 
-  // 2. Real-Time Lightning Strikes
-  if (STATE.layers.lightningGroup) {
-    STATE.layers.lightningGroup.clearLayers();
-    if (STATE.layerVisibility.lightning && nowcast.recent_lightning_strikes) {
-      nowcast.recent_lightning_strikes.forEach(strike => {
-        const isCG = strike.strike_type === "CG";
-        const marker = L.circleMarker([strike.lat, strike.lon], {
-          radius: isCG ? 6 : 4,
-          fillColor: isCG ? "#ef4444" : "#f59e0b",
-          color: "#ffffff",
-          weight: 1.5,
-          opacity: 0.95,
-          fillOpacity: 0.9
-        });
-        marker.bindTooltip(`<b>${strike.strike_type} Strike</b><br>${strike.peak_current_ka} kA (${strike.polarity})`, { direction: "top" });
-        STATE.layers.lightningGroup.addLayer(marker);
+  // 2. Lightning: bolts for cloud-to-ground, small bolts for in-cloud, fading with age
+  const ltg = STATE.layers.lightningGroup;
+  ltg?.clearLayers();
+  if (ltg && STATE.layerVisibility.lightning) {
+    (nowcast.recent_lightning_strikes || []).forEach(s => {
+      const age = s.age_seconds ?? 0;
+      const cg = s.strike_type === "CG";
+      const size = cg ? 18 : 12;
+      const opacity = Math.max(0.35, 1 - age / 900).toFixed(2);
+      const when = age < 60 ? `${age} s ago` : `${Math.round(age / 60)} min ago`;
+      ltg.addLayer(L.marker([s.lat, s.lon], {
+        icon: L.divIcon({
+          className: "", iconSize: [size, size], iconAnchor: [size / 2, size / 2],
+          html: `<svg class="bolt ${cg ? "" : "ic"} ${age < 60 ? "fresh" : ""}" style="opacity:${opacity}" viewBox="0 0 24 24"><path d="M13.5 2 4.5 13.5h6.5L9.5 22l10-12.5h-6.8z"/></svg>`
+        })
+      }).bindTooltip(`<b>${cg ? "Cloud-to-ground" : "In-cloud"} lightning</b><br>${Math.abs(s.peak_current_ka).toFixed(0)} kA · ${when}`, { direction: "top" }));
+    });
+  }
+
+  // 3. Storm cells, outlines and forecast tracks
+  const cells = STATE.layers.stormCellsGroup, track = STATE.layers.trajectoryGroup;
+  cells?.clearLayers();
+  track?.clearLayers();
+  if (!cells || !track) return;
+
+  (nowcast.active_cells || []).forEach(cell => {
+    const level = THREAT_LEVEL[cell.severity] || "high";
+    const color = MAP_RISK[level];
+    const here = [cell.centroid_lat, cell.centroid_lon];
+
+    if (cell.contour_polygon?.length > 2) {
+      cells.addLayer(L.polygon(cell.contour_polygon, { color, weight: 1.5, opacity: 0.85, fill: false, interactive: false }));
+    }
+
+    if (STATE.layerVisibility.tracking && cell.trajectory?.length) {
+      const pts = [here, ...cell.trajectory.map(p => [p.lat, p.lon])];
+      const leads = [0, ...cell.trajectory.map(p => p.lead_time_min)];
+      track.addLayer(L.polygon(coneAround(pts, leads), {
+        color: "#a9b8ff", weight: 1, opacity: 0.45, fillColor: "#a9b8ff", fillOpacity: 0.1, interactive: false
+      }));
+      track.addLayer(L.polyline(pts, { color: "#dfe5ff", weight: 2.5, opacity: 0.9, dashArray: "1 7", lineCap: "round", interactive: false }));
+      cell.trajectory.forEach(p => {
+        track.addLayer(L.circleMarker([p.lat, p.lon], { radius: 4, color: "#070a12", weight: 1.5, fillColor: "#dfe5ff", fillOpacity: 1, interactive: false }));
+        track.addLayer(L.marker([p.lat, p.lon], {
+          interactive: false, keyboard: false,
+          icon: L.divIcon({ className: "", iconSize: [0, 0], html: `<span class="track-tick">+${p.lead_time_min}m</span>` })
+        }));
       });
     }
-  }
 
-  // 3. Storm Cells & Trajectories
-  if (STATE.layers.stormCellsGroup && STATE.layers.trajectoryGroup) {
-    STATE.layers.stormCellsGroup.clearLayers();
-    STATE.layers.trajectoryGroup.clearLayers();
-
-    if (nowcast.active_cells && nowcast.active_cells.length > 0) {
-      nowcast.active_cells.forEach(cell => {
-        const cellMarker = L.circleMarker([cell.centroid_lat, cell.centroid_lon], {
-          radius: 12,
-          fillColor: "#ef4444",
-          color: "#ffffff",
-          weight: 2,
-          fillOpacity: 0.75
-        });
-        cellMarker.bindTooltip(`<b>${cell.cell_id}</b><br>${cell.max_reflectivity_dbz} dBZ`, { direction: "top" });
-        STATE.layers.stormCellsGroup.addLayer(cellMarker);
-
-        if (STATE.layerVisibility.tracking && cell.trajectory) {
-          const pathCoords = [[cell.centroid_lat, cell.centroid_lon]];
-          cell.trajectory.forEach(pt => {
-            pathCoords.push([pt.lat, pt.lon]);
-            const wpMarker = L.circleMarker([pt.lat, pt.lon], {
-              radius: 5,
-              fillColor: "#38bdf8",
-              color: "#ffffff",
-              weight: 1.5,
-              fillOpacity: 0.9
-            });
-            wpMarker.bindTooltip(`+${pt.lead_time_min}m forecast`, { direction: "right" });
-            STATE.layers.trajectoryGroup.addLayer(wpMarker);
-          });
-
-          const trajLine = L.polyline(pathCoords, {
-            color: "#38bdf8",
-            weight: 3,
-            dashArray: "6, 8",
-            opacity: 0.9
-          });
-          STATE.layers.trajectoryGroup.addLayer(trajLine);
-        }
-      });
-    }
-  }
-}
-
-/* ================= 5. Live Clocks & Timeline Display ================= */
-function startLiveClocks() {
-  function update() {
-    const now = new Date();
-    const utcHours = String(now.getUTCHours()).padStart(2, "0");
-    const utcMin = String(now.getUTCMinutes()).padStart(2, "0");
-    const utcSec = String(now.getUTCSeconds()).padStart(2, "0");
-    const utcEl = document.getElementById("utcClock");
-    if (utcEl) utcEl.textContent = `${utcHours}:${utcMin}:${utcSec}Z`;
-
-    const istOffset = 5.5 * 60 * 60 * 1000;
-    const istDate = new Date(now.getTime() + (now.getTimezoneOffset() * 60000) + istOffset);
-    const istHours = String(istDate.getHours()).padStart(2, "0");
-    const istMin = String(istDate.getMinutes()).padStart(2, "0");
-    const istSec = String(istDate.getSeconds()).padStart(2, "0");
-    const istEl = document.getElementById("istClock");
-    if (istEl) istEl.textContent = `${istHours}:${istMin}:${istSec}`;
-  }
-  update();
-  setInterval(update, 1000);
-}
-
-function updateTimelineDisplay() {
-  document.querySelectorAll(".timeline-step-btn").forEach((btn, idx) => {
-    if (idx === STATE.timeOffsetIdx) {
-      btn.classList.add("bg-primary", "text-on-primary", "font-bold", "shadow-lg");
-      btn.classList.remove("hover:text-primary", "hover:text-error");
-    } else {
-      btn.classList.remove("bg-primary", "text-on-primary", "font-bold", "shadow-lg");
-    }
+    const speed = Math.round(cell.speed_kmh || 0);
+    cells.addLayer(L.marker(here, {
+      zIndexOffset: 500,
+      icon: L.divIcon({
+        className: "", iconSize: [24, 24], iconAnchor: [12, 12],
+        html: `<div class="cell-marker" data-level="${level}" style="--risk:${color}">
+                 <span class="cell-pulse"></span><span class="cell-core"></span>
+                 <span class="cell-label"><b>${escapeHtml(cell.severity || "")}</b> storm${speed ? ` · ${speed} km/h ${escapeHtml(cell.direction_cardinal || "")}` : ""}</span>
+               </div>`
+      })
+    }).bindTooltip(`<b>${escapeHtml(cell.cell_id)}</b><br>${Number(cell.max_reflectivity_dbz).toFixed(0)} dBZ peak${cell.growth_state ? ` · ${escapeHtml(cell.growth_state)}` : ""}${cell.area_sq_km ? `<br>${Math.round(cell.area_sq_km)} km²` : ""}`, { direction: "top", offset: [0, -10] }));
   });
+}
+
+function renderSatellite(sat) {
+  if (STATE.layers.satelliteCanvas) {
+    STATE.map?.removeLayer(STATE.layers.satelliteCanvas);
+    STATE.layers.satelliteCanvas = null;
+  }
+  if (!STATE.map || !STATE.layerVisibility.satellite || !sat?.grid) return;
+
+  const { rows, cols, grid, bounds } = sat;
+  const canvas = document.createElement("canvas");
+  canvas.width = cols; canvas.height = rows;
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(cols, rows);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const t = grid[rows - 1 - r][c];
+      const i = (r * cols + c) * 4;
+      // Colder cloud tops = taller storms = brighter and more opaque
+      const k = Math.max(0, Math.min(1, -t / 80));
+      img.data[i] = 150 + 80 * k; img.data[i + 1] = 170 + 70 * k; img.data[i + 2] = 210 + 45 * k;
+      img.data[i + 3] = t > 0 ? 0 : Math.round(40 + 140 * k);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  STATE.layers.satelliteCanvas = L.imageOverlay(canvas.toDataURL(), [[bounds[0], bounds[1]], [bounds[2], bounds[3]]], { opacity: 0.7, interactive: false }).addTo(STATE.map);
+  STATE.layers.radarCanvas?.bringToFront();
+}
+
+/* ================= Timeline ================= */
+function updateTimelineDisplay() {
+  document.querySelectorAll("#timelineStepButtons .step").forEach((btn, idx) => {
+    btn.classList.toggle("active", idx === STATE.timeOffsetIdx);
+  });
+  const step = TIMELINE_STEPS[STATE.timeOffsetIdx];
+  setText("timelineLabel", step.label);
+
+  // Map chip: what time the map is showing
+  const m = step.offset_min;
+  const chip = $("mapTime");
+  if (chip) chip.dataset.kind = m < 0 ? "past" : m > 0 ? "future" : "now";
+  setText("mapTimeLabel", m < 0 ? `Radar, ${-m} min ago` : m > 0 ? `Forecast, +${m} min` : "Radar now");
+  const at = new Date(Date.now() + m * 60000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  setText("mapTimeMeta", `${regionLabel(STATE.currentNowcastData).split(" & ")[0]} · ${at}`);
 }
 
 function togglePlayback() {
   STATE.isPlaying = !STATE.isPlaying;
-  const playIcon = document.getElementById("play-icon");
-
+  setText("play-icon", STATE.isPlaying ? "pause" : "play_arrow");
+  $("playback-btn")?.setAttribute("aria-label", STATE.isPlaying ? "Pause timeline" : "Play timeline");
+  clearInterval(STATE.playTimer);
   if (STATE.isPlaying) {
-    if (playIcon) playIcon.textContent = "pause";
-    STATE.playTimer = setInterval(async () => {
+    STATE.playTimer = setInterval(() => {
       STATE.timeOffsetIdx = (STATE.timeOffsetIdx + 1) % TIMELINE_STEPS.length;
-      await fetchAndRenderData();
-    }, 2500);
-    showToast("Timeline Replay Active", "info");
-  } else {
-    if (playIcon) playIcon.textContent = "play_arrow";
-    clearInterval(STATE.playTimer);
-    showToast("Timeline Replay Paused", "info");
+      fetchAndRenderData();
+    }, 2000);
   }
 }
 
-/* ================= 6. Event Listeners & Modals ================= */
+/* ================= Dialogs ================= */
+function openDialog(id) {
+  const d = $(id);
+  if (d && !d.open) d.showModal();
+}
+
+/* ================= Event listeners ================= */
 function setupEventListeners() {
-  // Region Selector
-  const regSelect = document.getElementById("regionSelector");
-  if (regSelect) {
-    regSelect.addEventListener("change", async (e) => {
-      STATE.currentRegion = e.target.value;
-      const regObj = STATE.regionsData.find(r => r.id === STATE.currentRegion);
-      if (regObj && STATE.map) {
-        STATE.map.flyTo(regObj.center, 9, { duration: 1.2 });
-        showToast(`Switched radar station to ${regObj.name}`, "info");
-      }
-      await fetchAndRenderData();
-    });
-  }
+  $("regionSelector")?.addEventListener("change", async (e) => {
+    STATE.currentRegion = e.target.value;
+    const reg = STATE.regionsData.find(r => r.id === STATE.currentRegion);
+    if (reg && STATE.map) STATE.map.flyTo(reg.center, 9, { duration: 1 });
+    await fetchAndRenderData();
+  });
 
-  // Timeline Step Buttons (-60m to +90m)
-  document.querySelectorAll(".timeline-step-btn").forEach(btn => {
-    btn.addEventListener("click", async () => {
-      const idx = parseInt(btn.dataset.index, 10);
-      if (!isNaN(idx) && idx >= 0 && idx < TIMELINE_STEPS.length) {
-        STATE.timeOffsetIdx = idx;
-        await fetchAndRenderData();
-      }
+  document.querySelectorAll("#timelineStepButtons .step").forEach(btn => {
+    btn.addEventListener("click", () => {
+      STATE.timeOffsetIdx = parseInt(btn.dataset.index, 10);
+      fetchAndRenderData();
     });
   });
+  $("playback-btn")?.addEventListener("click", togglePlayback);
 
-  // Playback button
-  document.getElementById("playback-btn")?.addEventListener("click", togglePlayback);
-
-  // Quick Action: CAP Disseminate
-  const capBtn = document.getElementById("cap-alert-btn");
-  if (capBtn) {
-    capBtn.addEventListener("click", () => {
-      capBtn.innerHTML = '<span class="material-symbols-outlined text-[16px] animate-spin">refresh</span><span>DISSEMINATING CAP XML...</span>';
-      setTimeout(() => {
-        capBtn.innerHTML = '<span class="material-symbols-outlined text-[16px]">done_all</span><span>CAP ALERT BROADCASTED</span>';
-        showToast("CAP v1.2 Sachet Broadcasted to Emergency Gateways", "success");
-      }, 1000);
-    });
-  }
-
-  // Quick Action: Dispatch Siren
-  const dispatchBtn = document.getElementById("dispatch-siren-btn");
-  if (dispatchBtn) {
-    dispatchBtn.addEventListener("click", () => {
-      dispatchBtn.innerHTML = '<span class="material-symbols-outlined text-[18px]">check_circle</span><span>12 SEOC SIRENS ACTIVATED</span>';
-      showToast("12 SEOC Civil Sirens Activated Across Impact Zones", "danger");
-      playAlertAudio();
-    });
-  }
-
-  // Quick Action: 3D Dipole Layer
-  const dipoleBtn = document.getElementById("toggle-dipole-btn");
-  const dipoleLabel = document.getElementById("dipole-label");
-  let dipoleState = true;
-  if (dipoleBtn && dipoleLabel) {
-    dipoleBtn.addEventListener("click", () => {
-      dipoleState = !dipoleState;
-      if (dipoleState) {
-        dipoleLabel.textContent = "3D ELECTRIC DIPOLE [ON]";
-        dipoleBtn.classList.add("text-primary");
-        showToast("3D Electric Dipole Layer Enabled", "info");
-      } else {
-        dipoleLabel.textContent = "3D ELECTRIC DIPOLE [OFF]";
-        dipoleBtn.classList.remove("text-primary");
-        showToast("3D Electric Dipole Layer Disabled", "info");
-      }
-    });
-  }
-
-  // Audio Siren Toggle
-  document.getElementById("btnToggleAudio")?.addEventListener("click", () => {
-    STATE.audioEnabled = !STATE.audioEnabled;
-    const icon = document.getElementById("audioIcon");
-    if (STATE.audioEnabled) {
-      if (icon) icon.className = "fa-solid fa-volume-high text-cyan";
-      playAlertAudio();
-      showToast("Audio emergency sirens enabled", "warning");
-    } else {
-      if (icon) icon.className = "fa-solid fa-volume-xmark";
-      showToast("Audio emergency sirens muted", "info");
-    }
-  });
-
-  // Base Map Layer Selector
-  const baseMapSelect = document.getElementById("baseMapSelect");
-  if (baseMapSelect) {
-    baseMapSelect.addEventListener("change", (e) => {
-      const selected = e.target.value;
-      if (STATE.baseTileLayers && STATE.baseTileLayers[selected] && STATE.map) {
-        if (STATE.currentBaseLayer) {
-          STATE.map.removeLayer(STATE.currentBaseLayer);
-        }
-        STATE.currentBaseLayer = STATE.baseTileLayers[selected];
-        STATE.currentBaseLayer.addTo(STATE.map);
-        if (STATE.layers.radarCanvas && STATE.layers.radarCanvas.bringToFront) {
-          STATE.layers.radarCanvas.bringToFront();
-        }
-        showToast(`Map base switched to ${selected.replace('_', ' ').toUpperCase()}`, "info");
-      }
-    });
-  }
-
-  // Radar Overlays Checkboxes
-  document.getElementById("chkRadar")?.addEventListener("change", (e) => {
-    STATE.layerVisibility.radar = e.target.checked;
-    fetchAndRenderData();
-  });
-  document.getElementById("chkSat")?.addEventListener("change", (e) => {
-    STATE.layerVisibility.satellite = e.target.checked;
-    fetchAndRenderData();
-  });
-  document.getElementById("chkLtg")?.addEventListener("change", (e) => {
-    STATE.layerVisibility.lightning = e.target.checked;
-    if (!e.target.checked && STATE.layers.lightningGroup) STATE.layers.lightningGroup.clearLayers();
-    else fetchAndRenderData();
-  });
-  document.getElementById("chkTrack")?.addEventListener("change", (e) => {
-    STATE.layerVisibility.tracking = e.target.checked;
-    if (!e.target.checked && STATE.layers.trajectoryGroup) STATE.layers.trajectoryGroup.clearLayers();
-    else fetchAndRenderData();
-  });
-
-  // Modals Wiring
-  // 1. Sandbox Modal
-  document.getElementById("btnOpenSandbox")?.addEventListener("click", openSandboxModal);
-  document.getElementById("btnCloseSandbox")?.addEventListener("click", () => document.getElementById("sandboxModal")?.classList.add("hidden"));
-  document.getElementById("btnDismissSandbox")?.addEventListener("click", () => document.getElementById("sandboxModal")?.classList.add("hidden"));
-
-  // Sandbox Sliders Listeners
-  const sbSliders = ["sbMaxDbz", "sbLtgRate", "sbCape", "sbCin", "sbEchoTop", "sbCtt"];
-  sbSliders.forEach(id => {
-    document.getElementById(id)?.addEventListener("input", runCustomSandboxPrediction);
-  });
-
-  // Sandbox Presets
-  const setSandboxPreset = (dbz, ltg, cape, cin, echoTop, ctt, name, badgeType) => {
-    const sDbz = document.getElementById("sbMaxDbz");
-    const sLtg = document.getElementById("sbLtgRate");
-    const sCape = document.getElementById("sbCape");
-    const sCin = document.getElementById("sbCin");
-    const sEcho = document.getElementById("sbEchoTop");
-    const sCtt = document.getElementById("sbCtt");
-
-    if (sDbz) sDbz.value = dbz;
-    if (sLtg) sLtg.value = ltg;
-    if (sCape) sCape.value = cape;
-    if (sCin) sCin.value = cin;
-    if (sEcho) sEcho.value = echoTop;
-    if (sCtt) sCtt.value = ctt;
-
-    runCustomSandboxPrediction();
-    showToast(`Loaded ${name} preset`, badgeType);
+  const applyTheme = (dark) => {
+    if (dark) document.documentElement.dataset.theme = "dark";
+    else delete document.documentElement.dataset.theme;
+    setText("themeIcon", dark ? "light_mode" : "dark_mode");
   };
-
-  document.getElementById("presetFair")?.addEventListener("click", () => setSandboxPreset(18, 0, 350, 160, 5.0, -12, "Fair Weather", "success"));
-  document.getElementById("presetDeveloping")?.addEventListener("click", () => setSandboxPreset(38, 8, 1400, 65, 9.5, -42, "Developing Shower", "info"));
-  document.getElementById("presetSevere")?.addEventListener("click", () => setSandboxPreset(55, 35, 2800, 25, 14.5, -65, "Severe Supercell", "warning"));
-  document.getElementById("presetNorwester")?.addEventListener("click", () => setSandboxPreset(64, 68, 3800, 10, 17.5, -76, "Nor'wester Squall", "danger"));
-
-  // 2. Sounding Modal
-  document.getElementById("btnOpenSounding")?.addEventListener("click", openSoundingModal);
-  document.getElementById("btnCloseSounding")?.addEventListener("click", () => document.getElementById("soundingModal")?.classList.add("hidden"));
-  document.getElementById("btnDismissSounding")?.addEventListener("click", () => document.getElementById("soundingModal")?.classList.add("hidden"));
-
-  // 3. Meteogram Modal
-  document.getElementById("btnOpenMeteogram")?.addEventListener("click", openMeteogramModal);
-  document.getElementById("btnCloseMeteogram")?.addEventListener("click", () => document.getElementById("meteogramModal")?.classList.add("hidden"));
-  document.getElementById("btnDismissMeteogram")?.addEventListener("click", () => document.getElementById("meteogramModal")?.classList.add("hidden"));
-
-  // 4. Metrics Modal
-  document.getElementById("btnOpenMetrics")?.addEventListener("click", openMetricsModal);
-  document.getElementById("btnCloseMetrics")?.addEventListener("click", () => document.getElementById("metricsModal")?.classList.add("hidden"));
-  document.getElementById("btnDismissMetrics")?.addEventListener("click", () => document.getElementById("metricsModal")?.classList.add("hidden"));
-
-  // 5. Privacy Policy Modal
-  document.getElementById("btnOpenPrivacy")?.addEventListener("click", () => document.getElementById("privacyModal")?.classList.remove("hidden"));
-  document.getElementById("btnClosePrivacy")?.addEventListener("click", () => document.getElementById("privacyModal")?.classList.add("hidden"));
-  document.getElementById("btnDismissPrivacy")?.addEventListener("click", () => document.getElementById("privacyModal")?.classList.add("hidden"));
-
-  // 6. Active Alerts Modal
-  document.getElementById("btnOpenAlerts")?.addEventListener("click", () => document.getElementById("alertsModal")?.classList.remove("hidden"));
-  document.getElementById("btnCloseAlerts")?.addEventListener("click", () => document.getElementById("alertsModal")?.classList.add("hidden"));
-  document.getElementById("btnDismissAlerts")?.addEventListener("click", () => document.getElementById("alertsModal")?.classList.add("hidden"));
-
-  // Close modals on overlay backdrop click
-  document.querySelectorAll(".modal-overlay").forEach(overlay => {
-    overlay.addEventListener("click", (e) => {
-      if (e.target === overlay) overlay.classList.add("hidden");
-    });
+  applyTheme(document.documentElement.dataset.theme === "dark");
+  $("btnTheme")?.addEventListener("click", () => {
+    const dark = document.documentElement.dataset.theme !== "dark";
+    applyTheme(dark);
+    try { localStorage.setItem("aerocast_theme", dark ? "dark" : "light"); } catch (e) {}
   });
 
-  // Keyboard shortcuts
+  $("btnToggleAudio")?.addEventListener("click", () => {
+    STATE.audioEnabled = !STATE.audioEnabled;
+    setText("audioIcon", STATE.audioEnabled ? "volume_up" : "volume_off");
+    if (STATE.audioEnabled) playAlertAudio();
+    showToast(STATE.audioEnabled ? "Sound on for new warnings" : "Sound off", "info");
+  });
+
+  // Layers panel
+  $("btnLayers")?.addEventListener("click", (e) => {
+    const body = $("layersBody");
+    const open = body.classList.toggle("hidden") === false;
+    e.currentTarget.setAttribute("aria-expanded", String(open));
+  });
+  $("baseMapSelect")?.addEventListener("change", (e) => {
+    const next = STATE.baseTileLayers[e.target.value];
+    if (!next || !STATE.map) return;
+    if (STATE.currentBaseLayer) STATE.map.removeLayer(STATE.currentBaseLayer);
+    STATE.currentBaseLayer = next.addTo(STATE.map); // tiles sit in their own pane, under the radar
+    document.querySelector(".map-card")?.classList.toggle("base-dark", e.target.value === "dark");
+  });
+  const layerToggle = (id, key) => $(id)?.addEventListener("change", (e) => {
+    STATE.layerVisibility[key] = e.target.checked;
+    fetchAndRenderData();
+  });
+  layerToggle("chkRadar", "radar");
+  layerToggle("chkSat", "satellite");
+  layerToggle("chkLtg", "lightning");
+  layerToggle("chkTrack", "tracking");
+
+  // Dialog openers
+  $("btnOpenAlerts")?.addEventListener("click", () => openDialog("alertsModal"));
+  $("btnOpenSandbox")?.addEventListener("click", () => { openDialog("sandboxModal"); runCustomSandboxPrediction(); });
+  $("btnOpenSounding")?.addEventListener("click", openSoundingModal);
+  $("btnOpenMeteogram")?.addEventListener("click", openMeteogramModal);
+  $("btnOpenMetrics")?.addEventListener("click", () => openDialog("metricsModal"));
+  $("btnOpenPrivacy")?.addEventListener("click", () => openDialog("privacyModal"));
+
+  document.querySelectorAll("dialog").forEach(d => {
+    d.querySelector("[data-close]")?.addEventListener("click", () => d.close());
+    d.addEventListener("click", (e) => { if (e.target === d) d.close(); }); // backdrop
+  });
+
+  // Simulator
+  ["sbMaxDbz", "sbLtgRate", "sbCape", "sbCin", "sbEchoTop", "sbCtt"].forEach(id => $(id)?.addEventListener("input", runCustomSandboxPrediction));
+  const preset = (vals) => () => {
+    ["sbMaxDbz", "sbLtgRate", "sbCape", "sbCin", "sbEchoTop", "sbCtt"].forEach((id, i) => { if ($(id)) $(id).value = vals[i]; });
+    runCustomSandboxPrediction();
+  };
+  $("presetFair")?.addEventListener("click", preset([18, 0, 350, 160, 5.0, -12]));
+  $("presetDeveloping")?.addEventListener("click", preset([38, 8, 1400, 65, 9.5, -42]));
+  $("presetSevere")?.addEventListener("click", preset([55, 35, 2800, 25, 14.5, -65]));
+  $("presetNorwester")?.addEventListener("click", preset([64, 68, 3800, 10, 17.5, -76]));
+
+  // Space plays the timeline
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
-    if (e.code === "Space") {
-      e.preventDefault();
-      togglePlayback();
-    } else if (e.key === "Escape") {
-      document.querySelectorAll(".modal-overlay").forEach(m => m.classList.add("hidden"));
-    }
+    if (e.target.closest("input, select, textarea, button, dialog")) return;
+    if (e.code === "Space") { e.preventDefault(); togglePlayback(); }
   });
 }
 
 function playAlertAudio() {
-  const audio = document.getElementById("alertAudio");
-  if (audio) {
-    audio.currentTime = 0;
-    audio.play().catch(() => {});
-  }
+  const audio = $("alertAudio");
+  if (audio) { audio.currentTime = 0; audio.play().catch(() => {}); }
 }
 
-/* ================= 7. Toast Notification System ================= */
+/* ================= Toasts ================= */
 function showToast(message, type = "info") {
-  const container = document.getElementById("toastContainer");
+  const container = $("toastContainer");
   if (!container) return;
-
+  const names = { info: "info", success: "check_circle", warning: "warning", danger: "error" };
   const toast = document.createElement("div");
   toast.className = `toast toast-${type}`;
-
-  let icon = "fa-circle-info";
-  if (type === "success") icon = "fa-circle-check";
-  else if (type === "warning") icon = "fa-triangle-exclamation";
-  else if (type === "danger") icon = "fa-radiation";
-
-  toast.innerHTML = `<i class="fa-solid ${icon}"></i> <span>${message}</span>`;
+  toast.innerHTML = `${icon(names[type] || "info")}<span></span>`;
+  toast.lastChild.textContent = message;
   container.appendChild(toast);
-
-  setTimeout(() => {
-    if (toast.parentNode) toast.parentNode.removeChild(toast);
-  }, 4000);
+  setTimeout(() => toast.remove(), 3500);
 }
 
-/* ================= 8. Interactive "What-If" Sandbox Modal ================= */
-async function openSandboxModal() {
-  document.getElementById("sandboxModal")?.classList.remove("hidden");
-  await runCustomSandboxPrediction();
-}
-
+/* ================= What-if simulator ================= */
 async function runCustomSandboxPrediction() {
   const maxDbz = parseFloat(document.getElementById("sbMaxDbz")?.value || 55.0);
   const ltgRate = parseFloat(document.getElementById("sbLtgRate")?.value || 35.0);
@@ -1224,9 +1133,9 @@ async function runCustomSandboxPrediction() {
   }
 }
 
-/* ================= 9. Thermodynamic Skew-T Sounding Profile ================= */
+/* ================= Sounding & meteogram ================= */
 async function openSoundingModal() {
-  document.getElementById("soundingModal")?.classList.remove("hidden");
+  openDialog("soundingModal");
   const obs = STATE.currentNowcastData?.observation || {};
 
   const cape = Math.round(obs.cape_j_kg || 2850);
@@ -1264,7 +1173,7 @@ function renderSkewTChart() {
   const w = canvas.width;
   const h = canvas.height;
 
-  ctx.fillStyle = "#0a0e1a";
+  ctx.fillStyle = "#07080d";
   ctx.fillRect(0, 0, w, h);
 
   // Draw isobars
@@ -1315,7 +1224,7 @@ function renderSkewTChart() {
 
 /* ================= 10. Meteogram Time-Series Modal ================= */
 async function openMeteogramModal() {
-  document.getElementById("meteogramModal")?.classList.remove("hidden");
+  openDialog("meteogramModal");
   renderMeteogramChart();
 }
 
@@ -1326,7 +1235,7 @@ function renderMeteogramChart() {
   const w = canvas.width;
   const h = canvas.height;
 
-  ctx.fillStyle = "#0a0e1a";
+  ctx.fillStyle = "#07080d";
   ctx.fillRect(0, 0, w, h);
 
   // Draw axes
@@ -1365,119 +1274,109 @@ function renderMeteogramChart() {
   ctx.stroke();
 }
 
-/* ================= 11. Model Stats Modal ================= */
-async function openMetricsModal() {
-  document.getElementById("metricsModal")?.classList.remove("hidden");
-  const mAuc = document.getElementById("metricRocAuc");
-  const mF1 = document.getElementById("metricF1");
-  const mCsi = document.getElementById("metricCsi");
-  const mFar = document.getElementById("metricFar");
-
-  if (mAuc) mAuc.innerText = "0.892";
-  if (mF1) mF1.innerText = "0.841";
-  if (mCsi) mCsi.innerText = "0.725";
-  if (mFar) mFar.innerText = "0.148";
-}
-
-/* ================= 12. Area Search Autocomplete & Pinpoint Threat Assessment ================= */
+/* ================= Place search ================= */
 let searchDebounceTimer = null;
 let currentSuggestions = [];
+let activeSuggestion = -1;
 
 function initAreaSearch() {
-  const searchInput = document.getElementById("areaSearchInput");
-  const clearBtn = document.getElementById("btnClearSearch");
-  const dropdown = document.getElementById("searchSuggestionsDropdown");
+  const input = $("areaSearchInput");
+  const clearBtn = $("btnClearSearch");
+  const dropdown = $("searchSuggestionsDropdown");
+  if (!input) return;
 
-  if (!searchInput) return;
+  const kbd = document.querySelector(".search-kbd");
+  if (kbd && !/Mac|iPhone|iPad/.test(navigator.platform)) kbd.textContent = "Ctrl K";
 
-  // Keyboard shortcut Ctrl+K
   window.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      searchInput.focus();
-      searchInput.select();
+      input.focus();
+      input.select();
     }
   });
 
-  searchInput.addEventListener("input", (e) => {
-    const val = e.target.value.trim();
-    if (val.length > 0) clearBtn?.classList.remove("hidden");
-    else clearBtn?.classList.add("hidden");
-
+  input.addEventListener("input", () => {
+    const val = input.value.trim();
+    clearBtn?.classList.toggle("hidden", !val);
     clearTimeout(searchDebounceTimer);
-    searchDebounceTimer = setTimeout(async () => {
-      await performAreaSearch(val);
-    }, 220);
+    searchDebounceTimer = setTimeout(() => performAreaSearch(val), 220);
   });
-
-  searchInput.addEventListener("focus", async () => {
-    const val = searchInput.value.trim();
-    await performAreaSearch(val);
+  input.addEventListener("focus", () => performAreaSearch(input.value.trim()));
+  input.addEventListener("keydown", (e) => {
+    const items = [...document.querySelectorAll("#suggestionsList .suggestion")];
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!items.length) return;
+      activeSuggestion = (activeSuggestion + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+      items.forEach((el, i) => el.classList.toggle("active", i === activeSuggestion));
+      items[activeSuggestion].scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const pick = currentSuggestions[Math.max(0, activeSuggestion)];
+      if (pick) selectSearchedArea(pick);
+    } else if (e.key === "Escape") {
+      dropdown?.classList.add("hidden");
+      input.blur();
+    }
   });
 
   clearBtn?.addEventListener("click", () => {
-    searchInput.value = "";
-    clearBtn.classList.add("hidden");
+    clearSearchedArea();
     dropdown?.classList.add("hidden");
-    clearSearchedArea();
-    searchInput.focus();
+    input.focus();
   });
 
-  // Close dropdown on click outside
   document.addEventListener("click", (e) => {
-    const container = document.getElementById("areaSearchContainer");
-    if (container && !container.contains(e.target)) {
-      dropdown?.classList.add("hidden");
-    }
+    if (!$("areaSearchContainer")?.contains(e.target)) dropdown?.classList.add("hidden");
   });
 
-  // Searched area card button handlers
-  document.getElementById("btnCloseSearchedArea")?.addEventListener("click", (e) => {
-    if (e) { e.preventDefault(); e.stopPropagation(); }
-    const card = document.getElementById("searchedAreaCard");
-    if (card) { card.classList.add("hidden"); card.style.display = "none"; }
+  $("btnCloseSearchedArea")?.addEventListener("click", () => $("searchedAreaCard")?.classList.add("hidden"));
+  $("btnRecenterSearchedArea")?.addEventListener("click", () => {
+    const s = STATE.searchedLocation;
+    if (s && STATE.map) STATE.map.flyTo([s.lat, s.lon], 11, { duration: 1 });
   });
-
-  document.getElementById("btnRecenterSearchedArea")?.addEventListener("click", () => {
-    if (STATE.searchedLocation && STATE.map) {
-      STATE.map.flyTo([STATE.searchedLocation.lat, STATE.searchedLocation.lon], 12, { duration: 1 });
-    }
+  $("btnSwitchToNearestRadar")?.addEventListener("click", async () => {
+    const regId = STATE.searchedAssessment?.nearest_region_id;
+    if (!regId) return;
+    STATE.currentRegion = regId;
+    if ($("regionSelector")) $("regionSelector").value = regId;
+    showToast(`Using ${STATE.searchedAssessment.nearest_radar_station}`, "info");
+    await fetchAndRenderData();
+    const s = STATE.searchedLocation;
+    if (s && STATE.map) STATE.map.flyTo([s.lat, s.lon], 11, { duration: 1 });
   });
+  $("btnClearAreaPin")?.addEventListener("click", clearSearchedArea);
 
-  document.getElementById("btnSwitchToNearestRadar")?.addEventListener("click", async () => {
-    if (STATE.searchedAssessment && STATE.searchedAssessment.nearest_region_id) {
-      const regId = STATE.searchedAssessment.nearest_region_id;
-      STATE.currentRegion = regId;
-      const sel = document.getElementById("regionSelector");
-      if (sel) sel.value = regId;
-      showToast(`Switched radar to ${STATE.searchedAssessment.nearest_radar_station}`, "info");
-      await fetchAndRenderData();
-      if (STATE.searchedLocation && STATE.map) {
-        STATE.map.flyTo([STATE.searchedLocation.lat, STATE.searchedLocation.lon], 12, { duration: 1 });
-      }
-    }
-  });
-
-  document.getElementById("btnClearAreaPin")?.addEventListener("click", () => {
-    clearSearchedArea();
-    showToast("Cleared area search pin", "info");
-  });
-
-  // Map Click to Search
-  if (STATE.map) {
-    STATE.map.on("click", async (e) => {
-      const lat = e.latlng.lat;
-      const lon = e.latlng.lng;
-      const locObj = {
-        name: `Location (${lat.toFixed(4)}°, ${lon.toFixed(4)}°)`,
-        lat: lat,
-        lon: lon,
-        category: "coordinate",
-        state: "Pinned Area"
-      };
-      await selectSearchedArea(locObj);
+  const attachMapClick = () => {
+    if (!STATE.map) { setTimeout(attachMapClick, 250); return; }
+    STATE.map.on("click", (e) => {
+      const { lat, lng } = e.latlng;
+      $("mapHint")?.classList.add("hidden");
+      selectSearchedArea({ name: `Pinned spot ${lat.toFixed(3)}°, ${lng.toFixed(3)}°`, lat, lon: lng, category: "coordinate", state: "Pinned" });
     });
+  };
+  attachMapClick();
+}
+
+function renderSuggestionsList(items, headerText) {
+  activeSuggestion = -1;
+  setText("suggestionsTitle", /^Popular/.test(headerText) ? "Popular places" : "Results");
+  setText("suggestionsCount", items.length ? `${items.length}` : "");
+  const list = $("suggestionsList");
+  if (!list) return;
+  if (!items.length) {
+    list.innerHTML = `<div class="caption" style="padding:8px">No places found</div>`;
+    return;
   }
+  list.innerHTML = "";
+  items.forEach(loc => {
+    const btn = document.createElement("button");
+    btn.className = "suggestion";
+    btn.innerHTML = `${icon("location_on")}<span><span class="suggestion-name">${escapeHtml(loc.name)}</span><span class="suggestion-sub">${escapeHtml(loc.state || "India")}${loc.nearest_radar_station ? " · " + escapeHtml(loc.nearest_radar_station) : ""}</span></span>`;
+    btn.addEventListener("click", () => selectSearchedArea(loc));
+    list.appendChild(btn);
+  });
 }
 
 async function performAreaSearch(query) {
@@ -1539,34 +1438,6 @@ async function performAreaSearch(query) {
   dropdown.classList.remove("hidden");
 }
 
-function renderSuggestionsList(items, headerText) {
-  const listEl = document.getElementById("suggestionsList");
-  const countEl = document.getElementById("suggestionsCount");
-  if (countEl) countEl.innerText = `${items.length} found`;
-  if (!listEl) return;
-  listEl.innerHTML = "";
-
-  items.forEach(loc => {
-    const itemEl = document.createElement("div");
-    itemEl.className = "suggestion-item";
-    itemEl.innerHTML = `
-      <div class="suggestion-left">
-        <div class="suggestion-icon"><i class="fa-solid fa-location-dot"></i></div>
-        <div class="suggestion-info">
-          <span class="suggestion-name">${loc.name}</span>
-          <span class="suggestion-sub"><span>${loc.state || 'India'}</span> • <span class="font-mono">${loc.lat.toFixed(2)}°, ${loc.lon.toFixed(2)}°</span></span>
-        </div>
-      </div>
-      <div class="suggestion-right">
-        <span class="radar-dist-tag">${loc.distance_to_radar_km ? loc.distance_to_radar_km + ' km' : 'IMD DWR'}</span>
-      </div>
-    `;
-
-    itemEl.addEventListener("click", () => selectSearchedArea(loc));
-    listEl.appendChild(itemEl);
-  });
-}
-
 async function selectSearchedArea(loc) {
   STATE.searchedLocation = loc;
   const sInput = document.getElementById("areaSearchInput");
@@ -1578,7 +1449,7 @@ async function selectSearchedArea(loc) {
   if (dropdown) dropdown.classList.add("hidden");
 
   if (STATE.map) {
-    STATE.map.flyTo([loc.lat, loc.lon], 12, { duration: 1.2 });
+    STATE.map.flyTo([loc.lat, loc.lon], 11, { duration: 1.2 });
   }
   showToast(`Located ${loc.name}`, "info");
 
@@ -1768,8 +1639,8 @@ function renderSearchedAreaPin(data, category) {
 
   const ring = L.circle([lat, lon], {
     radius: 10000,
-    color: "#ef4444",
-    fillColor: "#ef4444",
+    color: "#ffffff",
+    fillColor: "#ffffff",
     fillOpacity: 0.08,
     weight: 1.5,
     dashArray: "4, 6"
@@ -1777,267 +1648,101 @@ function renderSearchedAreaPin(data, category) {
   STATE.layers.searchedAreaGroup.addLayer(ring);
 }
 
-function renderSearchedAreaCard(data, category) {
-  const card = document.getElementById("searchedAreaCard");
+const THREAT_LEVEL = { Low: "low", Moderate: "moderate", High: "high", Severe: "severe" };
+
+function renderSearchedAreaCard(data) {
+  const card = $("searchedAreaCard");
   if (!card) return;
-
   card.classList.remove("hidden");
-  card.style.display = "block";
 
-  const tTitle = document.getElementById("searchedAreaTitle");
-  const tCat = document.getElementById("searchedAreaCategory");
-  const tCoords = document.getElementById("searchedAreaCoords");
-  const tBadge = document.getElementById("searchedAreaThreatBadge");
-  const tScore = document.getElementById("searchedThreatScore");
-  const tHead = document.getElementById("searchedThreatHeadline");
-  const tRadar = document.getElementById("searchedRadarContext");
-  const tDbz = document.getElementById("searchedLocalDbz");
-  const tRain = document.getElementById("searchedRainRate");
-  const tCell = document.getElementById("searchedNearestCell");
-  const tEta = document.getElementById("searchedCellEta");
-  const tLtg = document.getElementById("searchedLightningCount");
-  const tTemp = document.getElementById("searchedCloudTemp");
-  const tSafe = document.getElementById("searchedSafetyText");
+  const level = THREAT_LEVEL[data.threat_level] || "low";
+  $("searchedRiskRow").dataset.level = level;
+  setText("searchedAreaTitle", data.location_name);
+  setText("searchedAreaCoords", `${data.query_lat.toFixed(3)}° N, ${data.query_lon.toFixed(3)}° E`);
+  setText("searchedAreaThreatBadge", RISK[level].label);
+  setText("searchedThreatScore", `${data.threat_score_pct}%`);
+  // Drop the shouted "DANGER:" style prefixes from the backend text
+  setText("searchedSafetyText", String(data.safety_directive || "").replace(/^[A-Z]+:\s*/, ""));
 
-  if (tTitle) tTitle.innerText = data.location_name;
-  if (tCat) tCat.innerText = category || "Locality";
-  if (tCoords) tCoords.innerText = `${data.query_lat.toFixed(4)}° N, ${data.query_lon.toFixed(4)}° E`;
-  
-  if (tBadge) {
-    tBadge.innerText = `${data.threat_level} Threat`;
-    tBadge.className = `badge badge-${data.threat_level.toLowerCase()}`;
-  }
-  if (tScore) tScore.innerText = `${data.threat_score_pct}%`;
-  if (tHead) {
-    tHead.innerText = data.threat_level === "Severe" ? "High-Impact Severe Convective Zone" : data.threat_level === "High" ? "Convective Thunderstorm Swath" : data.threat_level === "Moderate" ? "Developing Shower Activity" : "Stable Atmospheric Zone";
-  }
-  if (tRadar) tRadar.innerText = `Covered by ${data.nearest_radar_station} (${data.distance_to_radar_km} km)`;
-  if (tDbz) tDbz.innerText = `${data.local_dbz} dBZ`;
-  if (tRain) tRain.innerText = `${data.estimated_rain_rate_mmh} mm/h rain`;
-  
-  if (tCell) {
-    tCell.innerText = data.distance_to_nearest_cell_km !== null ? `${data.distance_to_nearest_cell_km} km` : "No cell within 60km";
-  }
-  if (tEta) {
-    if (data.estimated_cell_eta_minutes) {
-      tEta.innerHTML = `<i class="fa-solid fa-arrow-right text-danger"></i> ETA ~${data.estimated_cell_eta_minutes}m`;
-    } else if (data.nearest_cell_approaching) {
-      tEta.innerHTML = `<i class="fa-solid fa-arrow-right text-warning"></i> Approaching`;
-    } else {
-      tEta.innerHTML = `<i class="fa-solid fa-check text-success"></i> Clear horizon`;
-    }
-  }
-  if (tLtg) tLtg.innerText = `${data.lightning_strikes_15km} strikes`;
-  if (tTemp) tTemp.innerText = `${data.local_cloud_top_temp_c} °C`;
-  if (tSafe) tSafe.innerText = data.safety_directive;
+  const lw = data.live_weather;
+  setText("owmSummary", lw ? `${Math.round(lw.temperature_c)}°C, ${lw.condition}` : "—");
+  setText("searchedRainRate", data.estimated_rain_rate_mmh > 0 ? `${data.estimated_rain_rate_mmh} mm/h` : "None");
 
-  // OpenWeatherMap Live surface box
-  const owmBox = document.getElementById("owmLiveBox");
-  if (owmBox && data.live_weather) {
-    owmBox.classList.remove("hidden");
-    const lw = data.live_weather;
-    const tempEl = document.getElementById("owmTemp");
-    const condEl = document.getElementById("owmCondition");
-    const humEl = document.getElementById("owmHumidity");
-    const windEl = document.getElementById("owmWind");
-    const presEl = document.getElementById("owmPressure");
-    const iconEl = document.getElementById("owmWeatherIcon");
-
-    if (tempEl) tempEl.innerText = `${lw.temperature_c.toFixed(1)} °C`;
-    if (condEl) condEl.innerText = lw.condition;
-    if (humEl) humEl.innerText = `${lw.humidity_pct}%`;
-    if (windEl) windEl.innerText = `${lw.wind_speed_kmh.toFixed(1)} km/h`;
-    if (presEl) presEl.innerText = `${lw.pressure_hpa} hPa`;
-    if (iconEl && lw.icon_url) iconEl.src = lw.icon_url;
-  }
+  const dist = data.distance_to_nearest_cell_km;
+  setText("searchedNearestCell", dist == null
+    ? "None within 60 km"
+    : data.estimated_cell_eta_minutes ? `${dist} km, ~${data.estimated_cell_eta_minutes} min` : `${dist} km`);
+  setText("searchedLightningCount", `${data.lightning_strikes_15km} ${data.lightning_strikes_15km === 1 ? "strike" : "strikes"}`);
+  setText("searchedRadarContext", `Covered by ${data.nearest_radar_station}, ${data.distance_to_radar_km} km away`);
 }
 
 function clearSearchedArea() {
   STATE.searchedLocation = null;
   STATE.searchedAssessment = null;
-  if (STATE.layers.searchedAreaGroup) STATE.layers.searchedAreaGroup.clearLayers();
-  const card = document.getElementById("searchedAreaCard");
-  if (card) {
-    card.classList.add("hidden");
-    card.style.display = "none";
-  }
-  const sInput = document.getElementById("areaSearchInput");
-  if (sInput) sInput.value = "";
-  document.getElementById("btnClearSearch")?.classList.add("hidden");
+  STATE.layers.searchedAreaGroup?.clearLayers();
+  $("searchedAreaCard")?.classList.add("hidden");
+  if ($("areaSearchInput")) $("areaSearchInput").value = "";
+  $("btnClearSearch")?.classList.add("hidden");
 }
 
-/* ================= 13. AI Met Copilot / Chatbot ================= */
+/* ================= Weather assistant ================= */
 function initChatbot() {
-  const form = document.getElementById("copilotForm");
-  const input = document.getElementById("copilotInput");
-  const msgBox = document.getElementById("copilotMessages");
-  const btnReset = document.getElementById("btnResetCopilot");
-  const btnToggle = document.getElementById("btnToggleCopilotWindow");
-  const toggleIcon = document.getElementById("copilotToggleIcon");
-  const widget = document.getElementById("copilot-widget");
-  const copilotHeader = document.getElementById("copilotHeader");
-  const bodyWrapper = document.getElementById("copilotBodyWrapper");
+  const widget = $("copilot-widget");
+  const fab = $("btnOpenAssistant");
+  const input = $("copilotInput");
 
-  // Reset conversation
-  btnReset?.addEventListener("click", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (msgBox) {
-      msgBox.innerHTML = "";
-      sendInitialBotGreeting();
-      showToast("Cleared Met Copilot history", "info");
+  const setOpen = (open) => {
+    widget?.classList.toggle("hidden", !open);
+    fab?.classList.toggle("active", open);
+    if (open) {
+      if (!$("copilotMessages").children.length) sendInitialBotGreeting();
+      input?.focus();
     }
+  };
+  fab?.addEventListener("click", () => setOpen(widget.classList.contains("hidden")));
+  $("btnCloseAssistant")?.addEventListener("click", () => setOpen(false));
+  $("btnResetCopilot")?.addEventListener("click", () => {
+    $("copilotMessages").innerHTML = "";
+    sendInitialBotGreeting();
   });
-
-  // Minimize / Maximize Window Toggle Function
-  function toggleCopilotMinimize(forceState) {
-    if (!widget) return;
-    const isCurrentlyCollapsed = widget.classList.contains("collapsed");
-    const shouldCollapse = typeof forceState === "boolean" ? forceState : !isCurrentlyCollapsed;
-
-    if (shouldCollapse) {
-      widget.classList.add("collapsed");
-      if (bodyWrapper) {
-        bodyWrapper.style.display = "none";
-      }
-      if (toggleIcon) toggleIcon.textContent = "keyboard_arrow_up";
-    } else {
-      widget.classList.remove("collapsed");
-      if (bodyWrapper) {
-        bodyWrapper.style.display = "flex";
-      }
-      if (toggleIcon) toggleIcon.textContent = "keyboard_arrow_down";
-      if (msgBox) {
-        msgBox.scrollTop = msgBox.scrollHeight;
-      }
-    }
-  }
-
-  // Toggle button click
-  btnToggle?.addEventListener("click", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    toggleCopilotMinimize();
-  });
-
-  // Header click to expand/collapse (ignores reset button click)
-  copilotHeader?.addEventListener("click", (e) => {
-    if (e.target.closest("#btnResetCopilot") || e.target.closest("#btnToggleCopilotWindow")) {
-      return;
-    }
-    toggleCopilotMinimize();
-  });
-
-  // Suggestion chips
   document.querySelectorAll("#copilotChips button").forEach(chip => {
-    chip.addEventListener("click", () => {
-      const q = chip.dataset.query;
-      if (q) handleChatbotSubmit(q);
-    });
+    chip.addEventListener("click", () => handleChatbotSubmit(chip.dataset.query));
   });
-
-  // Input submit
-  form?.addEventListener("submit", (e) => {
+  $("copilotForm")?.addEventListener("submit", (e) => {
     e.preventDefault();
     const q = input?.value.trim();
-    if (q) {
-      handleChatbotSubmit(q);
-      if (input) input.value = "";
-    }
+    if (q) { handleChatbotSubmit(q); input.value = ""; }
   });
 }
 
 function sendInitialBotGreeting() {
-  const regName = STATE.currentNowcastData?.region_name || "Hyderabad & Telangana";
-  const obs = STATE.currentNowcastData?.observation || {};
-  const tempStr = obs.surface_temp_c ? `${obs.surface_temp_c.toFixed(1)}°C` : "26.3°C";
-  const greetingHtml = `
-    <div class="flex items-center gap-1 text-primary font-bold font-code-stream text-[11px] mb-1">
-      <span class="material-symbols-outlined text-[14px]">bolt</span>
-      <span>Vajra-Bot AI Met Copilot Active</span>
-    </div>
-    <p class="text-on-surface text-[12px]">
-      Synchronized with <strong>${regName}</strong> radar station & in-situ ground sensors (Current Temp: <strong class="text-primary">${tempStr}</strong>).
-      Ask me any question regarding real-time weather, thunderstorm tracking, lightning surge ETA, or life-safety directives.
-    </p>
-    <div class="grid grid-cols-3 gap-1 pt-1 font-code-stream text-[10px]">
-      <div class="bg-surface-container p-1 rounded border border-outline-variant/15"><span class="text-outline block">RADAR DBZ</span><span class="text-primary font-bold text-[11px]">${(obs.max_reflectivity_dbz || 45.7).toFixed(1)}</span></div>
-      <div class="bg-surface-container p-1 rounded border border-outline-variant/15"><span class="text-outline block">CAPE</span><span class="text-tertiary font-bold text-[11px]">${Math.round(obs.cape_j_kg || 2650)} J/kg</span></div>
-      <div class="bg-surface-container p-1 rounded border border-outline-variant/15"><span class="text-outline block">LEAD TIME</span><span class="text-secondary font-bold text-[11px]">T-32 min</span></div>
-    </div>
-  `;
-  addChatMessage("bot", greetingHtml);
+  const nowcast = STATE.currentNowcastData;
+  const pred = nowcast?.nowcasts?.["30m"];
+  const key = riskKey(pred);
+  addChatMessage("bot", `<p>${RISK[key].title} for <strong>${escapeHtml(regionLabel(nowcast))}</strong>, ${Math.round((pred?.thunderstorm_probability ?? 0) * 100)}% chance in the next 30 minutes.</p><p>Ask me about safety, storm timing, hail, or the weather in another city.</p>`);
 }
 
 function addChatMessage(sender, contentHtml) {
-  const container = document.getElementById("copilotMessages");
-  if (!container) return;
-
-  const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const msgDiv = document.createElement("div");
-
-  if (sender === "user") {
-    msgDiv.className = "flex items-start gap-space-xs justify-end";
-    msgDiv.innerHTML = `
-      <div class="bg-primary-container/20 border border-primary/30 p-space-xs rounded-lg rounded-tr-none text-body-sm text-on-surface max-w-[85%] shadow-sm">
-        <p class="text-[12px] font-medium leading-relaxed">${contentHtml}</p>
-        <span class="text-[9px] font-code-stream text-primary block text-right mt-1">${timeStr} • Analyst</span>
-      </div>
-      <div class="w-6 h-6 rounded-full bg-surface-container-high flex-shrink-0 flex items-center justify-center text-on-surface-variant mt-0.5 text-[12px]">
-        <span class="material-symbols-outlined text-[14px]">person</span>
-      </div>
-    `;
-  } else {
-    msgDiv.className = "flex items-start gap-space-xs";
-    msgDiv.innerHTML = `
-      <div class="w-6 h-6 rounded-lg bg-primary/20 flex-shrink-0 flex items-center justify-center text-primary mt-0.5">
-        <span class="material-symbols-outlined text-[14px]">smart_toy</span>
-      </div>
-      <div class="bg-surface-container-low p-space-sm rounded-xl rounded-tl-none border border-outline-variant/25 text-body-sm leading-relaxed shadow-sm space-y-space-xs max-w-[88%]">
-        ${contentHtml}
-        <span class="text-[9px] font-code-stream text-outline block text-right mt-1">${timeStr} • AI Met Copilot</span>
-      </div>
-    `;
-  }
-
-  container.appendChild(msgDiv);
-  container.scrollTop = container.scrollHeight;
+  const box = $("copilotMessages");
+  if (!box) return;
+  const div = document.createElement("div");
+  div.className = `msg ${sender}`;
+  div.innerHTML = `${sender === "user" ? `<p>${contentHtml}</p>` : contentHtml}<span class="msg-time">${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>`;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
 }
 
-function showTypingIndicator() {
-  const container = document.getElementById("copilotMessages");
-  if (!container) return null;
-
-  const typeDiv = document.createElement("div");
-  typeDiv.id = "chatTypingIndicator";
-  typeDiv.className = "flex items-start gap-space-xs";
-  typeDiv.innerHTML = `
-    <div class="w-6 h-6 rounded-lg bg-primary/20 flex-shrink-0 flex items-center justify-center text-primary mt-0.5">
-      <span class="material-symbols-outlined text-[14px] animate-spin">refresh</span>
-    </div>
-    <div class="bg-surface-container-low p-space-xs rounded-xl rounded-tl-none border border-outline-variant/25 text-code-stream text-[11px] text-primary flex items-center gap-1">
-      <span class="w-1.5 h-1.5 rounded-full bg-primary animate-ping"></span>
-      <span>Querying real-time in-situ Doppler radar & satellite data...</span>
-    </div>
-  `;
-  container.appendChild(typeDiv);
-  container.scrollTop = container.scrollHeight;
-  return typeDiv;
-}
-
-function removeTypingIndicator() {
-  const el = document.getElementById("chatTypingIndicator");
-  if (el && el.parentNode) el.parentNode.removeChild(el);
-}
-
-async function handleChatbotSubmit(query) {
+function handleChatbotSubmit(query) {
   addChatMessage("user", escapeHtml(query));
-  showTypingIndicator();
-
+  const box = $("copilotMessages");
+  const typing = document.createElement("div");
+  typing.className = "msg bot typing";
+  typing.textContent = "Checking the forecast…";
+  box.appendChild(typing);
+  box.scrollTop = box.scrollHeight;
   setTimeout(() => {
-    removeTypingIndicator();
-    const botReplyHtml = generateBotResponse(query);
-    addChatMessage("bot", botReplyHtml);
+    typing.remove();
+    addChatMessage("bot", generateBotResponse(query));
   }, 400);
 }
 
@@ -2058,8 +1763,8 @@ function generateBotResponse(query) {
   // 1. CAP v1.2 XML drafting
   if (q.includes("cap") || q.includes("xml") || q.includes("bulletin")) {
     return `
-      <p><strong class="text-primary"><i class="fa-solid fa-file-code"></i> Draft CAP v1.2 XML Emergency Bulletin:</strong></p>
-      <div class="bg-surface-container p-2 rounded text-[10px] font-mono text-cyan overflow-x-auto my-1 border border-outline-variant/20">
+      <p><strong>Draft CAP v1.2 XML Emergency Bulletin:</strong></p>
+      <div class="code">
         &lt;alert xmlns="urn:oasis:names:tc:emergency:cap:1.2"&gt;<br>
         &nbsp;&nbsp;&lt;identifier&gt;IND-DWR-${(nowcast?.region_id || 'HYD').substring(0,3).toUpperCase()}-9042&lt;/identifier&gt;<br>
         &nbsp;&nbsp;&lt;status&gt;Actual&lt;/status&gt;&lt;msgType&gt;Alert&lt;/msgType&gt;<br>
@@ -2070,16 +1775,16 @@ function generateBotResponse(query) {
         &nbsp;&nbsp;&lt;/info&gt;<br>
         &lt;/alert&gt;
       </div>
-      <p class="text-[11px] text-slate-300">Broadcast payload generated for NDMA, SEOC, and C-DOT cell broadcast gateways.</p>
+      <p>Broadcast payload generated for NDMA, SEOC, and C-DOT cell broadcast gateways.</p>
     `;
   }
 
   // 2. Explain ZDR Anomaly / Hail Aloft
   if (q.includes("zdr") || q.includes("hail") || q.includes("anomaly")) {
     return `
-      <p><strong class="text-tertiary"><i class="fa-solid fa-chart-line"></i> ZDR Depression &amp; Hail Core Aloft:</strong></p>
-      <p class="text-[11px] text-slate-300">Differential Reflectivity (ZDR) drops to <strong>-0.4 dB</strong> in the charging layer (6–10.5 km) while horizontal reflectivity (ZH) reaches <strong>${(obs.max_reflectivity_dbz || 58).toFixed(1)} dBZ</strong>.</p>
-      <p class="text-[11px] text-slate-300">This differential signature indicates tumbling, non-spherical hailstones suspended in an intense <strong>${(14 + ((obs.cape_j_kg || 2650)/4000)*18).toFixed(1)} m/s updraft</strong> core.</p>
+      <p><strong>ZDR Depression &amp; Hail Core Aloft:</strong></p>
+      <p>Differential Reflectivity (ZDR) drops to <strong>-0.4 dB</strong> in the charging layer (6–10.5 km) while horizontal reflectivity (ZH) reaches <strong>${(obs.max_reflectivity_dbz || 58).toFixed(1)} dBZ</strong>.</p>
+      <p>This differential signature indicates tumbling, non-spherical hailstones suspended in an intense <strong>${(14 + ((obs.cape_j_kg || 2650)/4000)*18).toFixed(1)} m/s updraft</strong> core.</p>
     `;
   }
 
@@ -2088,17 +1793,17 @@ function generateBotResponse(query) {
     const speed = pred.storm_speed_kmh || 38;
     const dir = pred.storm_direction_cardinal || "NE";
     return `
-      <p><strong class="text-cyan"><i class="fa-solid fa-timeline"></i> Projected Swath &amp; Storm Arrival:</strong></p>
-      <p class="text-[11px] text-slate-300">Convective cell is propagating <strong>${dir} at ${speed} km/h</strong>. Estimated ground impact across the urban corridor in <strong>T-${pred.lead_time_minutes || 28} minutes</strong>.</p>
-      <p class="text-[11px] text-slate-300">Doppler Reflectivity: <strong>${(pred.expected_max_dbz || 55).toFixed(1)} dBZ</strong> | Rain rate: <strong>${(pred.expected_max_dbz ? ((10**(pred.expected_max_dbz/10)/200)**(1/1.6)).toFixed(1) : '24.5')} mm/h</strong>.</p>
+      <p><strong>Projected Swath &amp; Storm Arrival:</strong></p>
+      <p>Convective cell is propagating <strong>${dir} at ${speed} km/h</strong>. Estimated ground impact across the urban corridor in <strong>T-${pred.lead_time_minutes || 28} minutes</strong>.</p>
+      <p>Doppler Reflectivity: <strong>${(pred.expected_max_dbz || 55).toFixed(1)} dBZ</strong> | Rain rate: <strong>${(pred.expected_max_dbz ? ((10**(pred.expected_max_dbz/10)/200)**(1/1.6)).toFixed(1) : '24.5')} mm/h</strong>.</p>
     `;
   }
 
   // 4. Substation and Rural School Threat Map
   if (q.includes("substation") || q.includes("school") || q.includes("infrastructure") || q.includes("exposure")) {
     return `
-      <p><strong class="text-error"><i class="fa-solid fa-tower-broadcast"></i> Infrastructure Exposure Analysis:</strong></p>
-      <ul class="text-[11px] text-slate-300 list-disc list-inside space-y-1 my-1">
+      <p><strong>Infrastructure Exposure Analysis:</strong></p>
+      <ul>
         <li><strong>Power Grid Substations:</strong> High surge risk; auto-isolation circuits recommended.</li>
         <li><strong>Rural Schools &amp; Farmlands:</strong> Direct cloud-to-ground lightning hazard; indoor protocol enforced.</li>
         <li><strong>Airport Flight Paths:</strong> Microburst wind shear advisory armed for approaching runways.</li>
@@ -2107,10 +1812,10 @@ function generateBotResponse(query) {
   }
 
   // 5. Safety Tips & Do's / Don'ts
-  if (q.includes("safe") || q.includes("do") || q.includes("don't") || q.includes("shelter") || q.includes("protect")) {
+  if (q.includes("safe") || /\bdo\b/.test(q) || q.includes("don't") || q.includes("shelter") || q.includes("protect")) {
     return `
-      <p><strong class="text-primary"><i class="fa-solid fa-person-shelter"></i> IMD / NDMA Lightning Life-Safety Directives:</strong></p>
-      <ul class="text-[11px] text-slate-300 list-disc list-inside space-y-1 my-1">
+      <p><strong>IMD / NDMA Lightning Life-Safety Directives:</strong></p>
+      <ul>
         <li><strong>Seek Immediate Sturdy Shelter:</strong> Move inside a solid concrete building or metal-topped vehicle.</li>
         <li><strong>Avoid Open Spaces:</strong> Never stand under tall trees, open playgrounds, or tin sheds.</li>
         <li><strong>30-30 Rule:</strong> If time between lightning flash and thunder is under 30 seconds, seek shelter immediately.</li>
@@ -2134,13 +1839,13 @@ function generateBotResponse(query) {
   for (const c of cityQueries) {
     if (q.includes(c.key) || q.includes(c.name.toLowerCase())) {
       return `
-        <p><strong class="text-cyan"><i class="fa-solid fa-location-dot"></i> Live Observation &amp; Thunder Status: ${c.name}</strong></p>
-        <ul class="text-[11px] text-slate-300 list-disc list-inside space-y-1 my-1">
+        <p><strong>Thunder outlook: ${c.name}</strong></p>
+        <ul>
           <li><strong>Temperature:</strong> ${c.temp} | <strong>Condition:</strong> ${c.cond}</li>
           <li><strong>Humidity:</strong> ${c.rh} | <strong>Radar Reflectivity:</strong> ${c.dbz}</li>
-          <li><strong>Thunderstorm Risk Level:</strong> <span class="text-primary font-bold">${c.risk}</span></li>
+          <li><strong>Thunderstorm Risk Level:</strong> <span>${c.risk}</span></li>
         </ul>
-        <p class="text-[11px] text-slate-300">Select ${c.name} in the radar dropdown to view live satellite soundings.</p>
+        <p>Pick ${c.name} in the region menu to see its radar.</p>
       `;
     }
   }
@@ -2148,14 +1853,14 @@ function generateBotResponse(query) {
   // 7. Searched area context
   if (searched && (q.includes("searched") || q.includes("area") || q.includes("here") || q.includes("location"))) {
     return `
-      <p><strong class="text-cyan"><i class="fa-solid fa-location-dot"></i> Pinpoint Status for ${searched.location_name}:</strong></p>
-      <ul class="text-[11px] text-slate-300 list-disc list-inside space-y-1 my-1">
-        <li><strong>Threat Level:</strong> <span class="text-primary font-bold">${searched.threat_level} (${searched.threat_score_pct}%)</span></li>
+      <p><strong>Pinpoint Status for ${searched.location_name}:</strong></p>
+      <ul>
+        <li><strong>Threat Level:</strong> <span>${searched.threat_level} (${searched.threat_score_pct}%)</span></li>
         <li><strong>Local Radar:</strong> ${searched.local_dbz} dBZ (${searched.estimated_rain_rate_mmh} mm/h rain)</li>
         <li><strong>Lightning (15km):</strong> ${searched.lightning_strikes_15km} strikes detected</li>
         <li><strong>Nearest Storm Core:</strong> ${searched.distance_to_nearest_cell_km !== null ? searched.distance_to_nearest_cell_km + ' km' : 'None within 60km'}</li>
       </ul>
-      <p class="text-[11px] text-slate-300"><strong>Advisory:</strong> <em>${searched.safety_directive}</em></p>
+      <p><strong>Advisory:</strong> <em>${searched.safety_directive}</em></p>
     `;
   }
 
@@ -2167,20 +1872,20 @@ function generateBotResponse(query) {
     const sProb = pred.thunderstorm_probability ? `${Math.round(pred.thunderstorm_probability * 100)}%` : "88%";
 
     return `
-      <p><strong class="text-primary"><i class="fa-solid fa-cloud-bolt"></i> Live Weather &amp; Thunder Nowcast: ${regName}</strong></p>
-      <ul class="text-[11px] text-slate-300 list-disc list-inside space-y-1 my-1">
+      <p><strong>Live Weather &amp; Thunder Nowcast: ${regName}</strong></p>
+      <ul>
         <li><strong>Surface Temp:</strong> ${sTemp} | <strong>Humidity:</strong> ${Math.round(obs.rh_850hpa_pct || 76)}%</li>
         <li><strong>Radar Reflectivity:</strong> ${sDbz} | <strong>Lightning Rate:</strong> ${sLtg}</li>
-        <li><strong>Thunderstorm Probability:</strong> <span class="text-error font-bold">${sProb}</span> (Lead: T-${pred.lead_time_minutes || 30}m)</li>
+        <li><strong>Thunderstorm Probability:</strong> <span>${sProb}</span> (Lead: T-${pred.lead_time_minutes || 30}m)</li>
       </ul>
-      <p class="text-[11px] text-slate-300">You can also search any specific city/locality using the search bar above!</p>
+      <p>Search any city or area in the bar at the top for a local check.</p>
     `;
   }
 
   // General fallback
   return `
-    <p><strong class="text-primary"><i class="fa-solid fa-circle-info"></i> Aerocast AI Met Copilot:</strong></p>
-    <p class="text-[11px] text-slate-300">Current Region: <strong>${regName}</strong> | Surface Temp: <strong>${(obs.surface_temp_c || 26.3).toFixed(1)}°C</strong> | Radar: <strong>${(obs.max_reflectivity_dbz || 45.7).toFixed(1)} dBZ</strong>.</p>
-    <p class="text-[11px] text-slate-300">Ask about weather in any city (e.g. <em>"Weather in Delhi"</em>, <em>"Is it raining in Kolkata?"</em>, <em>"Lightning risk in Mumbai"</em>) or <em>"Safety tips"</em>.</p>
+    <p><strong>Aerocast AI Met Copilot:</strong></p>
+    <p>Current Region: <strong>${regName}</strong> | Surface Temp: <strong>${(obs.surface_temp_c || 26.3).toFixed(1)}°C</strong> | Radar: <strong>${(obs.max_reflectivity_dbz || 45.7).toFixed(1)} dBZ</strong>.</p>
+    <p>Ask about weather in any city (e.g. <em>"Weather in Delhi"</em>, <em>"Is it raining in Kolkata?"</em>, <em>"Lightning risk in Mumbai"</em>) or <em>"Safety tips"</em>.</p>
   `;
 }
